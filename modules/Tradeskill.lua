@@ -34,6 +34,7 @@ local completedcasts = 0
 local restartdelay = 1
 
 local function tradeskillOnUpdate()
+	if not duration or duration <= 0 then return end
 	local currentTime = GetTime()
 	if casting then
 		if delayed then
@@ -112,14 +113,17 @@ function Tradeskill:UNIT_SPELLCAST_START(object, bar, unit, guid, spellID)
 		return self.hooks[object].UNIT_SPELLCAST_START(object, bar, unit, guid, spellID)
 	end
 	local spell, displayName, icon, startTime, endTime, isTradeskill = UnitCastingInfo(unit)
-	if isTradeskill then
+	isTradeskill = Quartz3.Util.SafeBoolean(isTradeskill, false)
+	startTime = Quartz3.Util.SafeNumber(startTime)
+	endTime = Quartz3.Util.SafeNumber(endTime)
+	if isTradeskill and startTime and endTime and endTime > startTime then
 		repeattimes = repeattimes or 1
 		duration = (endTime - startTime) / 1000
 		totaltime = duration * repeattimes
 		starttime = GetTime()
 		casting = true
 		Player.Bar.fadeOut = nil
-		castSpellID = spellID
+		castSpellID = not Quartz3.Util.IsSecret(spellID) and spellID or nil
 		bail = nil
 		delayed = nil
 
@@ -139,7 +143,7 @@ function Tradeskill:UNIT_SPELLCAST_START(object, bar, unit, guid, spellID)
 		end
 		castBarSpark:Show()
 
-		if (icon == "Interface\\Icons\\Temp" or icon == 136235) and Quartz3.db.profile.hidesamwise then
+		if not Quartz3.Util.IsSecret(icon) and (icon == "Interface\\Icons\\Temp" or icon == 136235) and Quartz3.db.profile.hidesamwise then
 			icon = 136243
 		end
 		castBarIcon:SetTexture(icon)
@@ -155,7 +159,7 @@ function Tradeskill:UNIT_SPELLCAST_STOP(event, unit)
 end
 
 function Tradeskill:UNIT_SPELLCAST_SUCCEEDED(event, unit, guid, spell)
-	if castSpellID == spell then
+	if castSpellID and not Quartz3.Util.IsSecret(spell) and castSpellID == spell then
 		completedcasts = completedcasts + 1
 	end
 end
@@ -168,6 +172,8 @@ function Tradeskill:UNIT_SPELLCAST_DELAYED(event, unit)
 	if not casting then return end
 
 	local _, _, _, startTime, _, isTradeskill = UnitCastingInfo(unit)
+	isTradeskill = Quartz3.Util.SafeBoolean(isTradeskill, false)
+	startTime = Quartz3.Util.SafeNumber(startTime)
 	if isTradeskill and startTime then
 		-- pushback moves the start of the cast
 		starttime = startTime / 1000

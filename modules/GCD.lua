@@ -101,7 +101,7 @@ end
 
 function GCD:OnDisable()
 	self:UnregisterAllEvents()
-	gcdbar:Hide()
+	if gcdbar then gcdbar:Hide() end
 end
 
 local function StartGCD(duration, spell)
@@ -118,7 +118,7 @@ function GCD:CheckGCD(event, unit, guid, spell)
 
 	-- The spell tells us if it is on the global cooldown, which is never secret.
 	-- Its cooldown is the global cooldown then, and the duration of that can run the bar even if it is secret.
-	if cooldown and cooldown.isOnGCD then
+	if cooldown and cooldown.isOnGCD and C_Spell.GetSpellCooldownDuration then
 		local duration = C_Spell.GetSpellCooldownDuration(spell)
 		if duration then
 			return StartGCD(duration, spell)
@@ -130,7 +130,7 @@ function GCD:CheckGCD(event, unit, guid, spell)
 	if cooldown then
 		start, dur = cooldown.startTime, cooldown.duration
 	end
-	if dur and not issecretvalue(dur) and dur > 0 and dur <= 1.5 then
+	if not Quartz3.Util.IsSecret(start) and not Quartz3.Util.IsSecret(dur) and start and dur and dur > 0 and dur <= 1.5 then
 		local duration = C_DurationUtil.CreateDuration()
 		duration:SetTimeFromStart(start, dur)
 		StartGCD(duration)

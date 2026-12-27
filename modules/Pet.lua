@@ -84,16 +84,12 @@ function Pet:OnDisable()
 	self.Bar:Hide()
 end
 
-function Pet:ApplySettings()
-	db = self.db.profile
-
-	-- obey the hideblizz setting no matter if disabled or not
+local function applyBlizzCastBar()
+	if not db or not PetCastingBarFrame then return end
 	if db.hideblizz then
-		PetCastingBarFrame.RegisterEvent = function() end
 		PetCastingBarFrame:UnregisterAllEvents()
 		PetCastingBarFrame:Hide()
 	else
-		PetCastingBarFrame.RegisterEvent = nil
 		PetCastingBarFrame:UnregisterAllEvents()
 		PetCastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_START", "pet")
 		PetCastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_STOP", "pet")
@@ -115,6 +111,13 @@ function Pet:ApplySettings()
 		PetCastingBarFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 		PetCastingBarFrame:RegisterEvent("UNIT_PET")
 	end
+end
+
+function Pet:ApplySettings()
+	db = self.db.profile
+
+	-- obey the hideblizz setting no matter if disabled or not
+	Quartz3:RunOutOfCombat("Pet_HideBlizz", applyBlizzCastBar)
 
 	self.Bar:SetConfig(db)
 	if self:IsEnabled() then

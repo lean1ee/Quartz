@@ -63,7 +63,7 @@ modules\Flight.lua
 modules\Buff.lua [ExcludeLoadGameType mainline]
 modules\BuffContainer.lua [AllowLoadGameType mainline]
 modules\Swing.lua [ExcludeLoadGameType mainline]
-modules\SwingForever.lua [AllowLoadGameType camelot][ExcludeLoadGameType standard, classic]
+modules\SwingForever.lua [AllowLoadGameType camelot, forever][ExcludeLoadGameType standard, classic]
 
 # classic-only modules
 modules\Range.lua [ExcludeLoadGameType mainline]

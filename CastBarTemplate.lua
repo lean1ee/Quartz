@@ -105,26 +105,28 @@ local function OnUpdate(self)
 	if self.channeling or self.casting then
 		local duration, delay = self.duration, self.delay
 
-		-- formatting goes through the duration, so that it also works when its values are secret
-		local timeText
-		if db.casttimecountup then
-			timeText = duration:FormatElapsedDuration(GetTimeFormatter())
-		else
-			timeText = duration:FormatRemainingDuration(GetTimeFormatter())
-		end
-
-		if delay and delay ~= 0 then
-			local sign = self.casting and "+" or "-"
-			if db.hidecasttime then
-				self.TimeText:SetFormattedText("|cffff0000%s%.1f|cffffffff %s", sign, delay, timeText)
+		if not db.hidetimetext then
+			-- formatting goes through the duration, so that it also works when its values are secret
+			local timeText
+			if db.casttimecountup then
+				timeText = duration:FormatElapsedDuration(GetTimeFormatter())
 			else
-				self.TimeText:SetFormattedText("|cffff0000%s%.1f|cffffffff %s / %s", sign, delay, timeText, duration:FormatTotalDuration(GetTimeFormatter(true)))
+				timeText = duration:FormatRemainingDuration(GetTimeFormatter())
 			end
-		else
-			if db.hidecasttime then
-				self.TimeText:SetText(timeText)
+
+			if delay and delay ~= 0 then
+				local sign = self.casting and "+" or "-"
+				if db.hidecasttime then
+					self.TimeText:SetFormattedText("|cffff0000%s%.1f|cffffffff %s", sign, delay, timeText)
+				else
+					self.TimeText:SetFormattedText("|cffff0000%s%.1f|cffffffff %s / %s", sign, delay, timeText, duration:FormatTotalDuration(GetTimeFormatter(true)))
+				end
 			else
-				self.TimeText:SetFormattedText("%s / %s", timeText, duration:FormatTotalDuration(GetTimeFormatter(true)))
+				if db.hidecasttime then
+					self.TimeText:SetText(timeText)
+				else
+					self.TimeText:SetFormattedText("%s / %s", timeText, duration:FormatTotalDuration(GetTimeFormatter(true)))
+				end
 			end
 		end
 
@@ -227,7 +229,7 @@ local nameTextOnFormat = SplitTargetFormat(L["%s on %s"]) or nameTextArrowFormat
 -- without the addon having to look at it.
 function CastBarTemplate:SetNameText(name)
 	local target = self.targetName
-	if not self.config.targetname or (not issecretvalue(target) and (not target or target == "")) then
+	if not self.config.targetname or (not Quartz3.Util.IsSecret(target) and (not target or target == "")) then
 		self.Text:SetText(name)
 		return
 	end
@@ -247,7 +249,7 @@ local function ToggleCastNotInterruptible(self, notInterruptible, init)
 	if self.unit == "player" and not init then return end
 	local db = self.config
 
-	if not issecretvalue(notInterruptible) then
+	if not Quartz3.Util.IsSecret(notInterruptible) then
 		notInterruptible = notInterruptible and true or false
 	end
 
@@ -264,9 +266,14 @@ local function ToggleCastNotInterruptible(self, notInterruptible, init)
 	end
 
 	-- the regular border, which makes room for the no interrupt border
-	self.backdrop.edgeFile = media:Fetch("border", db.border)
-	self.backdropInfo = self.backdrop
-	self:ApplyBackdrop()
+	local edgeFile = media:Fetch("border", db.border)
+	local edgeKey = edgeFile or false
+	if self._appliedBorder ~= edgeKey then
+		self._appliedBorder = edgeKey
+		self.backdrop.edgeFile = edgeFile
+		self.backdropInfo = self.backdrop
+		self:ApplyBackdrop()
+	end
 
 	local r, g, b = unpack(Quartz3.db.profile.bordercolor)
 	local a = Quartz3.db.profile.borderalpha
@@ -282,9 +289,14 @@ local function ToggleCastNotInterruptible(self, notInterruptible, init)
 	local border = self.NoInterruptBorder
 	if border then
 		if db.noInterruptChangeBorder then
-			border.backdrop.edgeFile = media:Fetch("border", db.noInterruptBorder)
-			border.backdropInfo = border.backdrop
-			border:ApplyBackdrop()
+			local noInterruptEdgeFile = media:Fetch("border", db.noInterruptBorder)
+			local noInterruptEdgeKey = noInterruptEdgeFile or false
+			if border._appliedBorder ~= noInterruptEdgeKey then
+				border._appliedBorder = noInterruptEdgeKey
+				border.backdrop.edgeFile = noInterruptEdgeFile
+				border.backdropInfo = border.backdrop
+				border:ApplyBackdrop()
+			end
 
 			r, g, b = unpack(db.noInterruptBorderColor)
 			border:SetBackdropBorderColor(r, g, b, db.noInterruptBorderAlpha)
@@ -347,7 +359,8 @@ function CastBarTemplate:UNIT_SPELLCAST_START(event, unit, guid, spellID)
 		notInterruptible = false
 	end
 
-	local isChargeSpell = numStages and numStages > 0
+	local safeStages = Quartz3.Util.SafeNumber(numStages, 0)
+	local isChargeSpell = safeStages > 0
 
 	local duration
 	if event == "UNIT_SPELLCAST_START" then
@@ -369,7 +382,7 @@ function CastBarTemplate:UNIT_SPELLCAST_START(event, unit, guid, spellID)
 
 	self.delay = 0
 	self.fadeOut = nil
-	self.numStages = numStages
+	self.numStages = safeStages
 
 	self.Bar:SetStatusBarColor(unpack(self.casting and Quartz3.db.profile.castingcolor or Quartz3.db.profile.channelingcolor))
 
@@ -377,11 +390,15 @@ function CastBarTemplate:UNIT_SPELLCAST_START(event, unit, guid, spellID)
 	self:Show()
 	self:SetAlpha(db.alpha)
 
-	self:SetNameText(displayName or spell)
+	if Quartz3.Util.IsSecret(displayName) or displayName then
+		self:SetNameText(displayName)
+	else
+		self:SetNameText(spell)
+	end
 
 	self.Spark:Show()
 
-	if not issecretvalue(icon) and (icon == "Interface\\Icons\\Temp" or icon == 136235) and Quartz3.db.profile.hidesamwise then
+	if not Quartz3.Util.IsSecret(icon) and (icon == "Interface\\Icons\\Temp" or icon == 136235) and Quartz3.db.profile.hidesamwise then
 		icon = 136243
 	end
 	self.Icon:SetTexture(icon)
@@ -1250,11 +1267,11 @@ Quartz3.CastBarTemplate.defaults = {
 	timetextx = 3,
 	timetexty = 0,
 
-	noInterruptBorderChange = false,
+	noInterruptChangeBorder = false,
 	noInterruptBorder = "Tooltip enlarged",
 	noInterruptBorderColor = {0.71, 0.73, 0.71}, -- Default color chosen by playing around with settings, rounded to 2 significant digits
 	noInterruptBorderAlpha = 1,
-	noInterruptColorChange = false,
+	noInterruptChangeColor = false,
 	noInterruptColor = {1.0, 0.49, 0},
 	noInterruptShield = true,
 }

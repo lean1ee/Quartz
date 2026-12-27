@@ -22,6 +22,8 @@ local L = LibStub("AceLocale-3.0"):GetLocale("Quartz3")
 local MODNAME = "Target"
 local Target = Quartz3:NewModule(MODNAME, "AceHook-3.0")
 
+local WoWRetail = (WOW_PROJECT_ID == WOW_PROJECT_MAINLINE)
+
 local db, getOptions
 
 local defaults = {
@@ -89,7 +91,7 @@ function Target:OnEnable()
 	self.Bar:RegisterEvents()
 	self.Bar:RegisterEvent("PLAYER_TARGET_CHANGED")
 	self.Bar.PLAYER_TARGET_CHANGED = self.Bar.UpdateUnit
-	self.lastNotInterruptible = false
+	self.Bar.lastNotInterruptible = false
 	self:ApplySettings()
 end
 
@@ -99,36 +101,41 @@ function Target:OnDisable()
 end
 
 function Target:PreShowCondition(bar, unit)
-	if (not db.showfriendly and UnitIsFriend("player", unit)) or
-	   (not db.showhostile and UnitIsEnemy("player", unit)) then
+	if (not db.showfriendly and Quartz3.Util.SafeBoolean(UnitIsFriend("player", unit), false)) or
+	   (not db.showhostile and Quartz3.Util.SafeBoolean(UnitIsEnemy("player", unit), false)) then
 		return true
+	end
+end
+
+local function applyBlizzCastBar()
+	if not db or not TargetFrameSpellBar then return end
+	if Target:IsEnabled() and db.hideblizz then
+		TargetFrameSpellBar:UnregisterAllEvents()
+		TargetFrameSpellBar:Hide()
+	else
+		TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_INTERRUPTED", "target")
+		TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_DELAYED", "target")
+		TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_CHANNEL_START", "target")
+		TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_CHANNEL_UPDATE", "target")
+		TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_CHANNEL_STOP", "target")
+		if WoWRetail then
+			TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_EMPOWER_START", "target")
+			TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_EMPOWER_UPDATE", "target")
+			TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_EMPOWER_STOP", "target")
+		end
+		TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_INTERRUPTIBLE", "target")
+		TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_NOT_INTERRUPTIBLE", "target")
+		TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_START", "target")
+		TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_STOP", "target")
+		TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_FAILED", "target")
+		TargetFrameSpellBar:RegisterEvent("PLAYER_ENTERING_WORLD")
 	end
 end
 
 function Target:ApplySettings()
 	db = self.db.profile
 
-	if TargetFrameSpellBar then
-		if self:IsEnabled() and db.hideblizz then
-			TargetFrameSpellBar:UnregisterAllEvents()
-			TargetFrameSpellBar:Hide()
-		else
-			TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_INTERRUPTED", "target")
-			TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_DELAYED", "target")
-			TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_CHANNEL_START", "target")
-			TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_CHANNEL_UPDATE", "target")
-			TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_CHANNEL_STOP", "target")
-			TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_EMPOWER_START", "target")
-			TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_EMPOWER_UPDATE", "target")
-			TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_EMPOWER_STOP", "target")
-			TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_INTERRUPTIBLE", "target")
-			TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_NOT_INTERRUPTIBLE", "target")
-			TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_START", "target")
-			TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_STOP", "target")
-			TargetFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_FAILED", "target")
-			TargetFrameSpellBar:RegisterEvent("PLAYER_ENTERING_WORLD")
-		end
-	end
+	Quartz3:RunOutOfCombat("Target_HideBlizz", applyBlizzCastBar)
 
 	self.Bar:SetConfig(db)
 	if self:IsEnabled() then

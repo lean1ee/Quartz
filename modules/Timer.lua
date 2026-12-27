@@ -185,7 +185,11 @@ do
 						get = function()
 							return ""
 						end,
-						set = function(info, name)
+						set = function(info, index)
+							local name = thistimers[index]
+							if not name and type(index) == "string" then
+								name = index
+							end
 							if name then
 								external[name] = nil
 								for k, v in ipairs(thistimers) do

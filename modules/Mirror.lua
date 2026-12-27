@@ -32,6 +32,7 @@ local AceEvent = LibStub("AceEvent-3.0")
 local lsmlist = AceGUIWidgetLSMlists
 
 local MIRRORTIMER_NUMTIMERS = MIRRORTIMER_NUMTIMERS or 3
+local FALLBACK_COLOR = {1, 1, 1}
 
 local WoWClassic = (WOW_PROJECT_ID == WOW_PROJECT_CLASSIC)
 
@@ -158,7 +159,10 @@ end})
 local mirrorOnUpdate, fakeOnUpdate
 do
 	function mirrorOnUpdate(frame)
-		local progress = GetMirrorTimerProgress(frame.mode) / 1000
+		local rawProgress = GetMirrorTimerProgress(frame.mode)
+		local progress = Quartz3.Util.SafeNumber(rawProgress)
+		if not progress then return end
+		progress = progress / 1000
 		progress = progress > frame.duration and frame.duration or progress
 		frame:SetValue(progress)
 		frame.TimeText:SetFormattedText(TimeFmt(progress))
@@ -240,14 +244,42 @@ function Mirror:OnEnable()
 	end)
 
 	media.RegisterCallback(self, "LibSharedMedia_Registered", function(mtype, key)
-		if mtype == "statusbar" and key == self.config.mirrortexture then
+		if mtype == "statusbar" and key == db.mirrortexture then
 			for i, v in pairs(mirrorbars) do
-				v:SetStatusBarTexture(media:Fetch("statusbar", self.config.mirrortexture))
+				v:SetStatusBarTexture(media:Fetch("statusbar", db.mirrortexture))
 			end
 		end
 	end)
 
 	self:ApplySettings()
+end
+
+local function applyBlizzMirrors(hide)
+	if hide then
+		if MirrorTimerContainer then
+			MirrorTimerContainer:UnregisterAllEvents()
+		else
+			for i = 1, 3 do
+				_G["MirrorTimer"..i]:UnregisterAllEvents()
+				_G["MirrorTimer"..i]:Hide()
+			end
+			UIParent:UnregisterEvent("MIRROR_TIMER_START")
+		end
+	else
+		if MirrorTimerContainer then
+			MirrorTimerContainer:Show()
+			MirrorTimerContainer:RegisterEvent("PLAYER_ENTERING_WORLD")
+			MirrorTimerContainer:RegisterEvent("MIRROR_TIMER_START")
+			MirrorTimerContainer:RegisterEvent("MIRROR_TIMER_STOP")
+			MirrorTimerContainer:RegisterEvent("MIRROR_TIMER_PAUSE")
+		else
+			for i = 1, 3 do
+				_G["MirrorTimer"..i]:RegisterEvent("MIRROR_TIMER_PAUSE")
+				_G["MirrorTimer"..i]:RegisterEvent("MIRROR_TIMER_STOP")
+			end
+			UIParent:RegisterEvent("MIRROR_TIMER_START")
+		end
+	end
 end
 
 function Mirror:OnDisable()
@@ -264,19 +296,7 @@ function Mirror:OnDisable()
 		v:SetScript("OnUpdate", nil)
 	end
 
-	if MirrorTimerContainer then
-		MirrorTimerContainer:Show()
-		MirrorTimerContainer:RegisterEvent("PLAYER_ENTERING_WORLD")
-		MirrorTimerContainer:RegisterEvent("MIRROR_TIMER_START")
-		MirrorTimerContainer:RegisterEvent("MIRROR_TIMER_STOP")
-		MirrorTimerContainer:RegisterEvent("MIRROR_TIMER_PAUSE")
-	else
-		for i = 1, 3 do
-			_G["MirrorTimer"..i]:RegisterEvent("MIRROR_TIMER_PAUSE")
-			_G["MirrorTimer"..i]:RegisterEvent("MIRROR_TIMER_STOP")
-		end
-		UIParent:RegisterEvent("MIRROR_TIMER_START")
-	end
+	Quartz3:RunOutOfCombat("Mirror_HideBlizz", applyBlizzMirrors, false)
 
 	media.UnregisterCallback(self, "LibSharedMedia_SetGlobal")
 	media.UnregisterCallback(self, "LibSharedMedia_Registered")
@@ -358,7 +378,8 @@ do
 		if db.showmirror then
 			for i = 1, MIRRORTIMER_NUMTIMERS do
 				local timer, value, maxvalue, scale, paused, label = GetMirrorTimerInfo(i)
-				if timer ~= "UNKNOWN" then
+				maxvalue = Quartz3.Util.SafeNumber(maxvalue, 0)
+				if timer and timer ~= "UNKNOWN" and maxvalue > 0 then
 					local t = new()
 					tmp[#tmp+1] = t
 					t.name = label
@@ -371,7 +392,7 @@ do
 		end
 
 		if db.showstatic then
-			local recoverydelay = GetCorpseRecoveryDelay()
+			local recoverydelay = Quartz3.Util.SafeNumber(GetCorpseRecoveryDelay(), 0)
 			if recoverydelay > 0 and UnitIsDeadOrGhost("player") then
 				if reztimermax == 0 then
 					reztimermax = recoverydelay
@@ -463,7 +484,7 @@ do
 				bar:Show()
 				bar:SetScript("OnUpdate", fakeOnUpdate)
 				if v.mode then
-					bar:SetStatusBarColor(unpack(db[v.mode]))
+					bar:SetStatusBarColor(unpack(db[v.mode] or FALLBACK_COLOR))
 				elseif v.color then
 					bar:SetStatusBarColor(unpack(v.color))
 				else
@@ -475,7 +496,7 @@ do
 				bar.duration = duration
 				bar:Show()
 				bar:SetScript("OnUpdate", mirrorOnUpdate)
-				bar:SetStatusBarColor(unpack(db[v.mode]))
+				bar:SetStatusBarColor(unpack(db[v.mode] or FALLBACK_COLOR))
 			end
 		end
 		for i = maxindex+1, #mirrorbars do
@@ -491,13 +512,15 @@ do
 	end
 end
 function Mirror:CHAT_MSG_BG_SYSTEM_NEUTRAL(event, msg)
-	if msg:match(L["1 minute"]) or msg:match(L["One minute until"]) then
+	local safeMsg = Quartz3.Util.SafeString(msg)
+	if not safeMsg then return end
+	if safeMsg:match(L["1 minute"]) or safeMsg:match(L["One minute until"]) then
 		gametimebase = GetTime()
 		gametimetostart = 60
-	elseif msg:match(L["30 seconds"]) or msg:match(L["Thirty seconds until"]) then
+	elseif safeMsg:match(L["30 seconds"]) or safeMsg:match(L["Thirty seconds until"]) then
 		gametimebase = GetTime()
 		gametimetostart = 30
-	elseif msg:match(L["15 seconds"]) or msg:match(L["Fifteen seconds until"]) then
+	elseif safeMsg:match(L["15 seconds"]) or safeMsg:match(L["Fifteen seconds until"]) then
 		gametimebase = GetTime()
 		gametimetostart = 15
 	end
@@ -513,8 +536,10 @@ function Mirror:LFG_PROPOSAL_End(event, msg)
 	self:UpdateBars()
 end
 function Mirror:READY_CHECK(event, msg, duration)
+	local safeDur = Quartz3.Util.SafeNumber(duration)
+	if not safeDur or safeDur <= 0 then return end
 	readycheckshowbase = GetTime()
-	readycheckshowduration = duration
+	readycheckshowduration = safeDur
 	self:UpdateBars()
 end
 function Mirror:READY_CHECK_FINISHED(event, msg)
@@ -706,31 +731,7 @@ do
 			for i, v in pairs(mirrorbars) do
 				direction = apply(i, v, direction)
 			end
-			if db.hideblizzmirrors then
-				if MirrorTimerContainer then
-					MirrorTimerContainer:UnregisterAllEvents()
-				else
-					for i = 1, 3 do
-						_G["MirrorTimer"..i]:UnregisterAllEvents()
-						_G["MirrorTimer"..i]:Hide()
-					end
-					UIParent:UnregisterEvent("MIRROR_TIMER_START")
-				end
-			else
-				if MirrorTimerContainer then
-					MirrorTimerContainer:Show()
-					MirrorTimerContainer:RegisterEvent("PLAYER_ENTERING_WORLD")
-					MirrorTimerContainer:RegisterEvent("MIRROR_TIMER_START")
-					MirrorTimerContainer:RegisterEvent("MIRROR_TIMER_STOP")
-					MirrorTimerContainer:RegisterEvent("MIRROR_TIMER_PAUSE")
-				else
-					for i = 1, 3 do
-						_G["MirrorTimer"..i]:RegisterEvent("MIRROR_TIMER_PAUSE")
-						_G["MirrorTimer"..i]:RegisterEvent("MIRROR_TIMER_STOP")
-					end
-					UIParent:RegisterEvent("MIRROR_TIMER_START")
-				end
-			end
+			Quartz3:RunOutOfCombat("Mirror_HideBlizz", applyBlizzMirrors, db.hideblizzmirrors)
 			db.RESURRECT_NO_TIMER = db.RESURRECT_NO_SICKNESS
 			self:UpdateBars()
 		end

@@ -40,8 +40,8 @@ local defaults = {
 		hideblizz = true,
 		showticks = true,
 		-- no interrupt is pointless for player, disable all options
-		noInterruptBorderChange = false,
-		noInterruptColorChange = false,
+		noInterruptChangeBorder = false,
+		noInterruptChangeColor = false,
 		noInterruptShield = false,
 		targetnamestyle = "default"
 	})
@@ -135,10 +135,8 @@ function Player:OnDisable()
 	self.Bar:Hide()
 end
 
-function Player:ApplySettings()
-	db = self.db.profile
-
-	-- obey the hideblizz setting no matter if disabled or not
+local function applyBlizzCastBar()
+	if not db then return end
 	if PlayerCastingBarFrame then
 		if db.hideblizz then
 			PlayerCastingBarFrame:UnregisterAllEvents()
@@ -149,9 +147,11 @@ function Player:ApplySettings()
 			PlayerCastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_CHANNEL_START", "player")
 			PlayerCastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_CHANNEL_UPDATE", "player")
 			PlayerCastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_CHANNEL_STOP", "player")
-			PlayerCastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_EMPOWER_START", "player")
-			PlayerCastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_EMPOWER_UPDATE", "player")
-			PlayerCastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_EMPOWER_STOP", "player")
+			if WoWRetail then
+				PlayerCastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_EMPOWER_START", "player")
+				PlayerCastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_EMPOWER_UPDATE", "player")
+				PlayerCastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_EMPOWER_STOP", "player")
+			end
 			PlayerCastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_INTERRUPTIBLE", "player")
 			PlayerCastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_NOT_INTERRUPTIBLE", "player")
 			PlayerCastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_START", "player")
@@ -159,13 +159,11 @@ function Player:ApplySettings()
 			PlayerCastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_FAILED", "player")
 			PlayerCastingBarFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 		end
-	else
+	elseif CastingBarFrame then
 		if db.hideblizz then
-			CastingBarFrame.RegisterEvent = function() end
 			CastingBarFrame:UnregisterAllEvents()
 			CastingBarFrame:Hide()
 		else
-			CastingBarFrame.RegisterEvent = nil
 			CastingBarFrame:UnregisterAllEvents()
 			CastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_START", "player")
 			CastingBarFrame:RegisterUnitEvent("UNIT_SPELLCAST_STOP", "player")
@@ -178,6 +176,13 @@ function Player:ApplySettings()
 			CastingBarFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 		end
 	end
+end
+
+function Player:ApplySettings()
+	db = self.db.profile
+
+	-- obey the hideblizz setting no matter if disabled or not
+	Quartz3:RunOutOfCombat("Player_HideBlizz", applyBlizzCastBar)
 
 	self.Bar:SetConfig(db)
 	if self:IsEnabled() then
@@ -234,8 +239,7 @@ local function setBarTicks(ticknum, duration, ticks)
 			barticks[k]:Hide()
 		end
 	else
-		barticks[1].Hide = nil
-		for i=1,#barticks do
+		for i = 1, #barticks do
 			barticks[i]:Hide()
 		end
 	end
@@ -426,10 +430,6 @@ local function getChannelingTicks(spell, spellid)
 		return 0
 	end
 	return channelingTicks[spellid] or channelingTicks[spell] or 0
-end
-
-local function isTalentKnown(talentID)
-	return (select(4, GetTalentInfoByID(19752, GetActiveSpecGroup())))
 end
 
 function Player:UpdateChannelingTicks()

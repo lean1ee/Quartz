@@ -103,7 +103,7 @@ function Focus:OnEnable()
 	self.Bar:RegisterEvent("PLAYER_FOCUS_CHANGED")
 	self.Bar.PLAYER_TARGET_CHANGED = self.Bar.UpdateUnit
 	self.Bar.PLAYER_FOCUS_CHANGED = self.Bar.UpdateUnit
-	self.lastNotInterruptible = false
+	self.Bar.lastNotInterruptible = false
 	self:ApplySettings()
 end
 
@@ -113,23 +113,19 @@ function Focus:OnDisable()
 end
 
 function Focus:PreShowCondition(bar, unit)
-	if (not db.showfriendly and UnitIsFriend("player", unit)) or
-	   (not db.showhostile and UnitIsEnemy("player", unit)) or
-	   (not db.showtarget and UnitIsUnit("target", unit)) then
+	if (not db.showfriendly and Quartz3.Util.SafeBoolean(UnitIsFriend("player", unit), false)) or
+	   (not db.showhostile and Quartz3.Util.SafeBoolean(UnitIsEnemy("player", unit), false)) or
+	   (not db.showtarget and Quartz3.Util.SafeBoolean(UnitIsUnit("target", unit), false)) then
 		return true
 	end
 end
 
-function Focus:ApplySettings()
-	db = self.db.profile
-
-	-- obey the hideblizz setting no matter if disabled or not
+local function applyBlizzCastBar()
+	if not db or not FocusFrameSpellBar then return end
 	if db.hideblizz then
-		FocusFrameSpellBar.RegisterEvent = function() end
 		FocusFrameSpellBar:UnregisterAllEvents()
 		FocusFrameSpellBar:Hide()
 	else
-		FocusFrameSpellBar.RegisterEvent = nil
 		FocusFrameSpellBar:UnregisterAllEvents()
 		FocusFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_START", "focus")
 		FocusFrameSpellBar:RegisterUnitEvent("UNIT_SPELLCAST_STOP", "focus")
@@ -153,6 +149,13 @@ function Focus:ApplySettings()
 		FocusFrameSpellBar:RegisterEvent("PLAYER_FOCUS_CHANGED")
 		FocusFrameSpellBar:RegisterEvent("CVAR_UPDATE")
 	end
+end
+
+function Focus:ApplySettings()
+	db = self.db.profile
+
+	-- obey the hideblizz setting no matter if disabled or not
+	Quartz3:RunOutOfCombat("Focus_HideBlizz", applyBlizzCastBar)
 
 	self.Bar:SetConfig(db)
 	if self:IsEnabled() then

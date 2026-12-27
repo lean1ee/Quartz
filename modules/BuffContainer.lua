@@ -34,6 +34,8 @@ local Target = Quartz3:GetModule("Target", true)
 local media = LibStub("LibSharedMedia-3.0")
 local lsmlist = AceGUIWidgetLSMlists
 
+local WoWRetail = (WOW_PROJECT_ID == WOW_PROJECT_MAINLINE)
+
 local UNITS = { "target", "focus" }
 local GROUPS = { "buffs", "debuffs" }
 local FILTERS = { buffs = "HELPFUL|PLAYER", debuffs = "HARMFUL|PLAYER" }
@@ -1005,7 +1007,9 @@ end
 -- Module
 
 function Buff:UNIT_AURA(event, unit)
-	containers[unit]:UpdateAllAuras()
+	if containers[unit] then
+		containers[unit]:UpdateAllAuras()
+	end
 end
 
 -- Auras of our casts and channels are not always removed from the container when they end.
@@ -1044,7 +1048,9 @@ function Buff:OnEnable()
 	self:RegisterUnitEvent("UNIT_AURA", nil, "target", "focus")
 	self:RegisterUnitEvent("UNIT_SPELLCAST_STOP", "CastStopped", "player")
 	self:RegisterUnitEvent("UNIT_SPELLCAST_CHANNEL_STOP", "CastStopped", "player")
-	self:RegisterUnitEvent("UNIT_SPELLCAST_EMPOWER_STOP", "CastStopped", "player")
+	if WoWRetail then
+		self:RegisterUnitEvent("UNIT_SPELLCAST_EMPOWER_STOP", "CastStopped", "player")
+	end
 	self.updateTimer = self:ScheduleRepeatingTimer("UpdateBars", 3)
 
 	local function mediaChanged(event, mtype)
@@ -1058,6 +1064,16 @@ function Buff:OnEnable()
 	self:ApplySettings()
 end
 
+local function disableContainers()
+	for _, unit in ipairs(UNITS) do
+		if containers[unit] then
+			containers[unit]:SetEnabled(false)
+			containers[unit]:Hide()
+		end
+		UpdateMover(unit)
+	end
+end
+
 function Buff:OnDisable()
 	self:UnregisterAllEvents()
 	self:CancelAllTimers()
@@ -1066,13 +1082,7 @@ function Buff:OnDisable()
 	media.UnregisterCallback(self, "LibSharedMedia_SetGlobal")
 	media.UnregisterCallback(self, "LibSharedMedia_Registered")
 
-	for _, unit in ipairs(UNITS) do
-		if containers[unit] then
-			containers[unit]:SetEnabled(false)
-			containers[unit]:Hide()
-		end
-		UpdateMover(unit)
-	end
+	Quartz3:RunOutOfCombat("BuffContainer_Layout", disableContainers)
 end
 
 function Buff:UpdateBars()
@@ -1095,14 +1105,19 @@ function Buff:ApplyStyle()
 	end
 end
 
-function Buff:ApplySettings()
-	db = self.db.profile
+local function applyAllContainerSettings()
 	if not containers.target then return end
-
 	for _, unit in ipairs(UNITS) do
 		ApplyContainerSettings(unit, containers[unit])
 		UpdateMover(unit)
 	end
+end
+
+function Buff:ApplySettings()
+	db = self.db.profile
+	if not containers.target then return end
+
+	Quartz3:RunOutOfCombat("BuffContainer_Layout", applyAllContainerSettings)
 	if self:IsEnabled() then
 		self:ApplyStyle()
 		self:UpdateBars()

@@ -231,6 +231,64 @@ function Quartz3:Merge(source, target)
 end
 
 Quartz3.Util = {}
+
+function Quartz3.Util.IsSecret(val)
+	if issecretvalue and issecretvalue(val) then
+		return true
+	end
+	return false
+end
+
+function Quartz3.Util.SafeBoolean(val, default)
+	if Quartz3.Util.IsSecret(val) or val == nil then
+		return default
+	end
+	return val and true or false
+end
+
+function Quartz3.Util.SafeNumber(val, default)
+	if Quartz3.Util.IsSecret(val) or type(val) ~= "number" then
+		return default
+	end
+	return val
+end
+
+function Quartz3.Util.SafeString(val, default)
+	if Quartz3.Util.IsSecret(val) or type(val) ~= "string" then
+		return default
+	end
+	return val
+end
+
+do
+	local pending = {}
+	local combatFrame = CreateFrame("Frame")
+	combatFrame:SetScript("OnEvent", function(self)
+		while not InCombatLockdown() do
+			local key, entry = next(pending)
+			if key == nil then
+				self:UnregisterEvent("PLAYER_REGEN_ENABLED")
+				return
+			end
+			pending[key] = nil
+			entry.func(unpack(entry.args, 1, entry.n))
+		end
+	end)
+
+	function Quartz3:RunOutOfCombat(key, func, ...)
+		if not InCombatLockdown() then
+			pending[key] = nil
+			return func(...)
+		end
+		pending[key] = {
+			func = func,
+			args = { ... },
+			n = select("#", ...),
+		}
+		combatFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
+	end
+end
+
 function Quartz3.Util.TimeFormat(num, isCastTime)
 	if num <= 10 or (isCastTime and num <= 60) then
 		return ("%%.%df"):format(db.casttimeprecision), num

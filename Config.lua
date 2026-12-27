@@ -189,7 +189,12 @@ end
 local optionsPanelID
 function Quartz3:ChatCommand(input)
 	if not input or input:trim() == "" then
-		Settings.OpenToCategory(optionsPanelID)
+		if InCombatLockdown() then
+			self:Print("Options will open when combat ends.")
+			Quartz3:RunOutOfCombat("OpenOptions", Settings.OpenToCategory, optionsPanelID)
+		else
+			Settings.OpenToCategory(optionsPanelID)
+		end
 	else
 		LibStub("AceConfigCmd-3.0").HandleCommand(Quartz3, "quartz", "Quartz3", input)
 	end

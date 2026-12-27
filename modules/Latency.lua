@@ -83,8 +83,8 @@ end
 function Latency:OnDisable()
 	self:UnregisterAllEvents()
 	media.UnregisterCallback(self, "LibSharedMedia_SetGlobal")
-	lagbox:Hide()
-	lagtext:Hide()
+	if lagbox then lagbox:Hide() end
+	if lagtext then lagtext:Hide() end
 end
 
 function Latency:CURRENT_SPELL_CAST_CHANGED(event)
@@ -105,12 +105,26 @@ function Latency:UNIT_SPELLCAST_START(object, bar, unit, guid, spellID)
 
 	-- the latency is shown relative to the cast times, which is only possible if they are not secret
 	local duration = bar.duration
-	if not sendTime or not duration or duration:HasSecretValues() then return end
+	if not sendTime or not duration or duration:HasSecretValues() then
+		if lagbox then lagbox:Hide() end
+		if lagtext then lagtext:Hide() end
+		return
+	end
 	local startTime, endTime = duration:GetStartTime(), duration:GetEndTime()
+	local castlength = (startTime and endTime) and (endTime - startTime) or nil
+	if not castlength or castlength <= 0 then
+		if lagbox then lagbox:Hide() end
+		if lagtext then lagtext:Hide() end
+		sendTime = nil
+		return
+	end
 
 	timeDiff = GetTime() - sendTime
-	local castlength = endTime - startTime
-	timeDiff = timeDiff > castlength and castlength or timeDiff
+	if timeDiff < 0 then
+		timeDiff = 0
+	elseif timeDiff > castlength then
+		timeDiff = castlength
+	end
 	local perc = timeDiff / castlength
 
 	lagbox:ClearAllPoints()
@@ -189,8 +203,8 @@ function Latency:UNIT_SPELLCAST_DELAYED(object, bar, unit)
 end
 
 function Latency:UNIT_SPELLCAST_INTERRUPTED(event, unit)
-	lagbox:Hide()
-	lagtext:Hide()
+	if lagbox then lagbox:Hide() end
+	if lagtext then lagtext:Hide() end
 end
 
 function Latency:ApplySettings()

@@ -55,7 +55,9 @@ local function OnUpdate()
 	if not swingDuration or swingDuration:HasExpired() then
 		return swingbar:Hide()
 	end
-	remainingtext:SetFormattedText("%.1f", swingDuration:GetRemainingDuration())
+	if db.remainingtext then
+		remainingtext:SetFormattedText("%.1f", math.max(0, swingDuration:GetRemainingDuration()))
+	end
 end
 
 local function OnHide()
@@ -98,14 +100,14 @@ end
 
 function Swing:OnDisable()
 	self:UnregisterAllEvents()
-	swingbar:Hide()
+	if swingbar then swingbar:Hide() end
 end
 
 -- A swing of the player happened, the next one of that type follows after the duration.
 -- The bar shows the main hand and ranged attacks, like it does on other clients.
 function Swing:PLAYER_SWING(event, duration, swingType)
-	if issecretvalue(duration) or issecretvalue(swingType) then return end
-	if swingType == Enum.PlayerSwingType.OffHand then return end
+	if Quartz3.Util.IsSecret(duration) or Quartz3.Util.IsSecret(swingType) then return end
+	if Enum.PlayerSwingType and swingType == Enum.PlayerSwingType.OffHand then return end
 
 	if not duration or duration <= 0 then
 		swingDuration = nil
