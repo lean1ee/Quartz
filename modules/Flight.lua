@@ -145,7 +145,7 @@ function Flight:BeginFlight(duration, destination)
 	Player.Bar:Show()
 	Player.Bar:SetAlpha(Player.db.profile.alpha)
 
-	if WoWClassic then
+	if WoWClassic or Quartz3.IsForever then
 		Player.Bar.Icon:SetTexture("Interface\\Icons\\ability_eyeoftheowl")
 	else
 		Player.Bar.Icon:SetTexture("Interface\\Icons\\ability_druid_flightform")

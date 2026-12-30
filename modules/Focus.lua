@@ -26,7 +26,7 @@ local MODNAME = "Focus"
 local Focus = Quartz3:NewModule(MODNAME)
 
 local WoWRetail = (WOW_PROJECT_ID == WOW_PROJECT_MAINLINE)
-local WoWForever = (WOW_PROJECT_ID == WOW_PROJECT_CAMELOT)
+local WoWForever = Quartz3.IsForever
 
 local db, getOptions
 

@@ -185,11 +185,7 @@ do
 						get = function()
 							return ""
 						end,
-						set = function(info, index)
-							local name = thistimers[index]
-							if not name and type(index) == "string" then
-								name = index
-							end
+						set = function(info, name)
 							if name then
 								external[name] = nil
 								for k, v in ipairs(thistimers) do
@@ -201,7 +197,20 @@ do
 								AceEvent.SendMessage(Timer, "Quartz3Mirror_UpdateCustom")
 							end
 						end,
-						values = thistimers,
+						values = function()
+							local vals = {}
+							local currentTime = GetTime()
+							for i = #thistimers, 1, -1 do
+								local name = thistimers[i]
+								local timer = rawget(external, name)
+								if timer and timer.endTime and timer.endTime > currentTime then
+									vals[name] = name
+								else
+									table.remove(thistimers, i)
+								end
+							end
+							return vals
+						end,
 						order = -1,
 					},
 				},

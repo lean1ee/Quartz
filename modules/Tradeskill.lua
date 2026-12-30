@@ -23,9 +23,17 @@ local MODNAME = "Tradeskill"
 local Tradeskill = Quartz3:NewModule(MODNAME, "AceHook-3.0")
 local Player = Quartz3:GetModule("Player")
 
+local WoWRetail = (WOW_PROJECT_ID == WOW_PROJECT_MAINLINE) or Quartz3.IsForever
+
 local TimeFmt = Quartz3.Util.TimeFormat
 
-local getOptions
+local db, getOptions
+
+local defaults = {
+	profile = {
+		deplete = false,
+	}
+}
 
 local castBar, castBarText, castBarTimeText, castBarIcon, castBarSpark, castBarParent
 
@@ -36,6 +44,7 @@ local restartdelay = 1
 local function tradeskillOnUpdate()
 	if not duration or duration <= 0 then return end
 	local currentTime = GetTime()
+	local deplete = db.deplete
 	if casting then
 		if delayed then
 			-- the player bar handled the pushback of the current cast and put the bar on a timer for that
@@ -44,9 +53,11 @@ local function tradeskillOnUpdate()
 			castBar:SetMinMaxValues(0, totaltime)
 		end
 		local elapsed = duration * completedcasts + currentTime - starttime
-		castBar:SetValue(elapsed)
+		if elapsed > totaltime then elapsed = totaltime end
+		castBar:SetValue(deplete and totaltime - elapsed or elapsed)
 
 		local perc = (currentTime - starttime) / duration
+		if deplete then perc = 1 - perc end
 		castBarSpark:ClearAllPoints()
 		castBarSpark:SetPoint("CENTER", castBar, "LEFT", perc * castBar:GetWidth(), 0)
 
@@ -59,17 +70,18 @@ local function tradeskillOnUpdate()
 		if (starttime + duration + restartdelay < currentTime) or (completedcasts >= repeattimes) or bail or completedcasts == 0 then
 			Player.Bar.fadeOut = true
 			Player.Bar.stopTime = currentTime
-			castBar:SetValue(duration * repeattimes)
+			castBar:SetValue((deplete and not bail) and 0 or duration * repeattimes)
 			castBarTimeText:SetText("")
 			castBarSpark:Hide()
 			castBarParent:SetScript("OnUpdate", Player.Bar.OnUpdate)
 			castBar:SetMinMaxValues(0, 1)
 		else
 			local elapsed = duration * completedcasts
-			castBar:SetValue(elapsed)
+			if elapsed > totaltime then elapsed = totaltime end
+			castBar:SetValue(deplete and totaltime - elapsed or elapsed)
 
 			castBarSpark:ClearAllPoints()
-			castBarSpark:SetPoint("CENTER", castBar, "LEFT", castBar:GetWidth(), 0)
+			castBarSpark:SetPoint("CENTER", castBar, "LEFT", deplete and 0 or castBar:GetWidth(), 0)
 
 			if Player.db.profile.hidecasttime then
 				castBarTimeText:SetFormattedText(TimeFmt(totaltime - elapsed))
@@ -81,6 +93,9 @@ local function tradeskillOnUpdate()
 end
 
 function Tradeskill:OnInitialize()
+	self.db = Quartz3.db:RegisterNamespace(MODNAME, defaults)
+	db = self.db.profile
+
 	self:SetEnabledState(Quartz3:GetModuleEnabled(MODNAME))
 	Quartz3:RegisterModuleOptions(MODNAME, getOptions, L["Tradeskill Merge"])
 end
@@ -92,15 +107,39 @@ function Tradeskill:OnEnable()
 	self:RegisterUnitEvent("UNIT_SPELLCAST_SUCCEEDED", nil, "player")
 	self:RegisterUnitEvent("UNIT_SPELLCAST_INTERRUPTED", nil, "player")
 	self:RegisterUnitEvent("UNIT_SPELLCAST_DELAYED", nil, "player")
+	if WoWRetail then
+		if ProfessionsFrame and ProfessionsFrame.CraftingPage then
+			self:SecureHook(ProfessionsFrame.CraftingPage, "CreateInternal", "DoTradeSkillProfessions")
+		else
+			self:RegisterEvent("ADDON_LOADED")
+		end
+	end
 	if C_TradeSkillUI and C_TradeSkillUI.CraftRecipe then
 		self:SecureHook(C_TradeSkillUI, "CraftRecipe", "DoTradeSkill")
-		self:SecureHook(C_TradeSkillUI, "CraftEnchant", "DoTradeSkill")
-		self:SecureHook(C_TradeSkillUI, "CraftSalvage", "DoTradeSkill")
+		if C_TradeSkillUI.CraftEnchant then
+			self:SecureHook(C_TradeSkillUI, "CraftEnchant", "DoTradeSkill")
+		end
+		if C_TradeSkillUI.CraftSalvage then
+			self:SecureHook(C_TradeSkillUI, "CraftSalvage", "DoTradeSkill")
+		end
 		-- recrafting is always a single craft, and has no count argument
-		self:SecureHook(C_TradeSkillUI, "RecraftRecipe", "DoRecraft")
-		self:SecureHook(C_TradeSkillUI, "RecraftRecipeForOrder", "DoRecraft")
-	else
+		if C_TradeSkillUI.RecraftRecipe then
+			self:SecureHook(C_TradeSkillUI, "RecraftRecipe", "DoRecraft")
+		end
+		if C_TradeSkillUI.RecraftRecipeForOrder then
+			self:SecureHook(C_TradeSkillUI, "RecraftRecipeForOrder", "DoRecraft")
+		end
+	elseif not WoWRetail then
 		self:SecureHook("DoTradeSkill")
+	end
+end
+
+function Tradeskill:ADDON_LOADED(event, addon)
+	if addon == "Blizzard_Professions" and ProfessionsFrame and ProfessionsFrame.CraftingPage then
+		if not self:IsHooked(ProfessionsFrame.CraftingPage, "CreateInternal") then
+			self:SecureHook(ProfessionsFrame.CraftingPage, "CreateInternal", "DoTradeSkillProfessions")
+		end
+		self:UnregisterEvent("ADDON_LOADED")
 	end
 end
 
@@ -118,6 +157,9 @@ function Tradeskill:UNIT_SPELLCAST_START(object, bar, unit, guid, spellID)
 	endTime = Quartz3.Util.SafeNumber(endTime)
 	if isTradeskill and startTime and endTime and endTime > startTime then
 		repeattimes = repeattimes or 1
+		if completedcasts >= repeattimes then
+			completedcasts = 0
+		end
 		duration = (endTime - startTime) / 1000
 		totaltime = duration * repeattimes
 		starttime = GetTime()
@@ -130,7 +172,7 @@ function Tradeskill:UNIT_SPELLCAST_START(object, bar, unit, guid, spellID)
 		castBar:SetStatusBarColor(unpack(Quartz3.db.profile.castingcolor))
 		castBar:SetMinMaxValues(0, totaltime)
 
-		castBar:SetValue(0)
+		castBar:SetValue(db.deplete and totaltime or 0)
 		castBarParent:Show()
 		castBarParent:SetScript("OnUpdate", tradeskillOnUpdate)
 		castBarParent:SetAlpha(Player.db.profile.alpha)
@@ -150,6 +192,7 @@ function Tradeskill:UNIT_SPELLCAST_START(object, bar, unit, guid, spellID)
 
 		Player:ClearStages(bar)
 	else
+		castBar:SetMinMaxValues(0, 1)
 		return self.hooks[object].UNIT_SPELLCAST_START(object, bar, unit, guid, spellID)
 	end
 end
@@ -182,6 +225,10 @@ function Tradeskill:UNIT_SPELLCAST_DELAYED(event, unit)
 	end
 end
 
+function Tradeskill:DoTradeSkillProfessions(_, id, num)
+	self:DoTradeSkill(id, num)
+end
+
 function Tradeskill:DoTradeSkill(id, num)
 	completedcasts = 0
 	repeattimes = tonumber(num) or 1
@@ -192,6 +239,7 @@ function Tradeskill:DoRecraft()
 end
 
 function Tradeskill:ApplySettings()
+	db = self.db.profile
 	castBarParent = Player.Bar
 	castBar = Player.Bar.Bar
 	castBarText = Player.Bar.Text
@@ -219,6 +267,15 @@ do
 						set = function(info, v)
 							Quartz3:SetModuleEnabled(MODNAME, v)
 						end,
+						order = 100,
+					},
+					deplete = {
+						type = "toggle",
+						name = L["Descending Bar"],
+						desc = L["Drain the bar from full to empty as crafts complete, instead of filling it up"],
+						get = function() return db.deplete end,
+						set = function(info, v) db.deplete = v end,
+						order = 101,
 					},
 				},
 			}

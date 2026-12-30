@@ -26,26 +26,50 @@ local Player = Quartz3:GetModule("Player")
 local Focus = Quartz3:GetModule("Focus", true)
 local Target = Quartz3:GetModule("Target", true)
 
-local TimeFmt = Quartz3.Util.TimeFormat
-
 local media = LibStub("LibSharedMedia-3.0")
 local lsmlist = AceGUIWidgetLSMlists
 
-local tsort, tinsert = table.sort, table.insert
-local bit_band = bit.band
+----------------------------
+-- Upvalues
+local CreateFrame, UIParent = CreateFrame, UIParent
+local CreateColor = CreateColor
+local UnitExists, UnitIsEnemy, UnitAffectingCombat, UnitIsDeadOrGhost = UnitExists, UnitIsEnemy, UnitAffectingCombat, UnitIsDeadOrGhost
+local UnitCastingInfo, UnitChannelInfo = UnitCastingInfo, UnitChannelInfo
+local UnitCastingDuration, UnitChannelDuration = UnitCastingDuration, UnitChannelDuration
+local UnitName, GetRaidTargetIndex, SetRaidTargetIconTexture = UnitName, GetRaidTargetIndex, SetRaidTargetIconTexture
+local UnitShouldDisplaySpellTargetName = UnitShouldDisplaySpellTargetName
+local UnitSpellTargetName = UnitSpellTargetName
+local Ambiguate = Ambiguate
+local IsInInstance = IsInInstance
+local IsSpellImportant = C_Spell and C_Spell.IsSpellImportant
+local format = string.format
+local ipairs, type, unpack, wipe = ipairs, type, unpack, wipe
+local Util = Quartz3.Util
+
+local TIMER_ELAPSED = Enum.StatusBarTimerDirection and Enum.StatusBarTimerDirection.ElapsedTime
+local TIMER_REMAINING = Enum.StatusBarTimerDirection and Enum.StatusBarTimerDirection.RemainingTime
+local TIMER_IMMEDIATE = Enum.StatusBarInterpolation and Enum.StatusBarInterpolation.Immediate
+
+local INITIAL_BAR_POOL = 8
+local PLACEHOLDER_BARS = 3
+local UPDATE_THROTTLE = 0.05
 
 local locked = true
 local db, getOptions
+local barColorObj, noInterruptColorObj, importantColorObj, importantNoInterruptColorObj
+local mover
+local activeUnits = {}
+local updatePending = false
 
 local defaults = {
 	profile = {
 		icons = true,
 		iconside = "left",
 
-		anchor = "free", -- "free"
+		raidicons = true,
+		raidiconside = "left",
 
-		x = 500,
-		y = 700,
+		anchor = "free", -- "free"
 		growdirection = "down", -- "up"
 
 		position = "topleft",
@@ -56,59 +80,353 @@ local defaults = {
 
 		nametext = true,
 		timetext = true,
+		targetname = true,
+		targetnamestyle = "default",
 
 		texture = "Minimalist",
 		width = 150,
 		height = 16,
 		font = "Friz Quadrata TT",
 		fontsize = 10,
+		fontOutline = "SHADOW",
+		fontShadowColor = {0, 0, 0, 1},
+		fontShadowOffsetX = 0.8,
+		fontShadowOffsetY = -0.8,
 		alpha = 1,
 
 		textcolor = {1, 1, 1},
 		barcolor = {0.71, 0, 1},
+		noInterruptColor = {0.5, 0.5, 0.5},
+		importantColor = {1.0, 0.2, 0.8},
+		importantNoInterruptColor = {0.6, 0.2, 1.0},
 
 		instanceonly = true,
 	}
 }
 
+-- Center-relative free coordinates, kept out of the defaults so stored legacy bottom-left values can be migrated once.
+local FREE_DEFAULT_X, FREE_DEFAULT_Y = 0, 150
+
+local function freeX()
+	local x = db.x
+	if x == nil then x = FREE_DEFAULT_X end
+	return x
+end
+
+local function freeY()
+	local y = db.y
+	if y == nil then y = FREE_DEFAULT_Y end
+	return y
+end
+
+local POSITION_GROWS_UP = { top = true, topright = true, topleft = true, leftup = true, rightup = true }
+
+local function growsUp()
+	if db.anchor == "free" then
+		return db.growdirection == "up"
+	end
+	return POSITION_GROWS_UP[db.position] or false
+end
+
+-- Splits a format string holding spell name and target name so C_StringUtil.WrapString
+-- can omit the separator together with an empty secret target name.
+local function SplitTargetFormat(fmt)
+	local text = format(fmt, "\001", "\002")
+	local before, between, after = text:match("^(.-)\001(.-)\002(.*)$")
+	if before then
+		return { nameFirst = true, before = before, between = between, after = after }
+	end
+	before, between, after = text:match("^(.-)\002(.-)\001(.*)$")
+	if before then
+		return { nameFirst = false, before = before, between = between, after = after }
+	end
+end
+
+local nameTextArrowFormat = SplitTargetFormat("%s -> %s")
+local nameTextOnFormat = SplitTargetFormat(L["%s on %s"]) or nameTextArrowFormat
+
+local applyBar
+
 local function OnHide(frame)
 	frame:SetScript("OnUpdate", nil)
+	frame.durationObj = nil
+	frame.castUnit = nil
+	frame.spellName = nil
+	frame.isChannel = nil
+	frame.elapsed = 0
 end
+
+local function createBar()
+	local bar = Quartz3:CreateStatusBar(nil, UIParent)
+	bar:SetFrameStrata("MEDIUM")
+	bar:Hide()
+	bar:SetScript("OnHide", OnHide)
+	bar:SetBackdrop({bgFile = "Interface\\Tooltips\\UI-Tooltip-Background", tile = true, tileSize = 16})
+	bar:SetBackdropColor(0, 0, 0)
+
+	bar.TextFrame = CreateFrame("Frame", nil, bar)
+	bar.TextFrame:SetAllPoints(bar)
+	bar.TextFrame:SetFrameLevel(bar:GetFrameLevel() + 4)
+
+	bar.Text = bar.TextFrame:CreateFontString(nil, "OVERLAY")
+	bar.TimeText = bar.TextFrame:CreateFontString(nil, "OVERLAY")
+	bar.Icon = bar:CreateTexture(nil, "ARTWORK")
+
+	bar.RaidIcon = bar:CreateTexture(nil, "OVERLAY")
+	bar.RaidIcon:SetTexture("Interface\\TargetingFrame\\UI-RaidTargetingIcons")
+	bar.RaidIcon:Hide()
+
+	return bar
+end
+
+-- Lazily creates bar slots beyond the pre-allocated pool without calling Enemy:ApplySettings() mid-combat.
 local castbars = setmetatable({}, {
-	__index = function(t,k)
-		local bar = Quartz3:CreateStatusBar(nil, UIParent)
+	__index = function(t, k)
+		if type(k) ~= "number" or k < 1 then return nil end
+		local bar = createBar()
 		t[k] = bar
-		bar:SetFrameStrata("MEDIUM")
-		bar:Hide()
-		bar:SetScript("OnHide", OnHide)
-		bar:SetBackdrop({bgFile = "Interface\\Tooltips\\UI-Tooltip-Background", tile = true, tileSize = 16})
-		bar:SetBackdropColor(0,0,0)
-		bar.Text = bar:CreateFontString(nil, "OVERLAY")
-		bar.TimeText = bar:CreateFontString(nil, "OVERLAY")
-		bar.Icon = bar:CreateTexture(nil, "ARTWORK")
-		if k == 1 then
-			bar:SetMovable(true)
-			bar:RegisterForDrag("LeftButton")
-			bar:SetClampedToScreen(true)
+		if db and applyBar then
+			applyBar(k, bar)
 		end
-		Enemy:ApplySettings()
 		return bar
 	end
 })
 
-local casts = {}
-local new, del
-do
-	local tblCache = setmetatable({}, {__mode="k"})
-	function new()
-		local entry = next(tblCache)
-		if entry then tblCache[entry] = nil else entry = {} end
-		return entry
+-- The real bars have secret anchors, dragging and position reads go through this placeholder box.
+local function ensureMover()
+	if mover then return mover end
+
+	mover = CreateFrame("Frame", nil, UIParent)
+	mover:SetFrameStrata("MEDIUM")
+	mover:SetMovable(true)
+	mover:SetClampedToScreen(true)
+	mover:EnableMouse(false)
+	mover:RegisterForDrag("LeftButton")
+	mover:Hide()
+
+	mover.bg = mover:CreateTexture(nil, "BACKGROUND")
+	mover.bg:SetAllPoints(mover)
+	mover.bg:SetColorTexture(0, 0.5, 1, 0.25)
+
+	mover.rows = {}
+	for i = 1, PLACEHOLDER_BARS do
+		local row = CreateFrame("StatusBar", nil, mover)
+		row:SetMinMaxValues(0, 1)
+		row.bg = row:CreateTexture(nil, "BACKGROUND")
+		row.bg:SetAllPoints(row)
+		row.bg:SetColorTexture(0, 0, 0, 1)
+		row.icon = row:CreateTexture(nil, "ARTWORK")
+		row.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+		row.name = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+		row.time = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+		mover.rows[i] = row
 	end
 
-	function del(t)
-		wipe(t)
-		tblCache[t] = true
+	mover:SetScript("OnDragStart", mover.StartMoving)
+	mover:SetScript("OnDragStop", function(frame)
+		frame:StopMovingOrSizing()
+		local scale = frame:GetScale()
+		local cx = UIParent:GetWidth() / 2 / scale
+		local cy = UIParent:GetHeight() / 2 / scale
+		db.x = frame:GetLeft() - cx
+		if db.growdirection == "up" then
+			db.y = frame:GetBottom() - cy
+		else
+			db.y = frame:GetTop() - cy - db.height
+		end
+		Enemy:ApplySettings()
+	end)
+
+	local demoTime = 0
+	mover:SetScript("OnUpdate", function(self, elapsed)
+		demoTime = demoTime + elapsed
+		for i, row in ipairs(self.rows) do
+			row:SetValue((demoTime * 0.35 + i * 0.33) % 1)
+		end
+	end)
+
+	return mover
+end
+
+local function positionMover()
+	if not mover then return end
+
+	local width, height, spacing = db.width, db.height, db.spacing
+	local growUp = growsUp()
+	local rows = #mover.rows
+
+	mover:SetScale(Player.db.profile.scale)
+	mover:SetSize(width, rows * height + (rows - 1) * spacing)
+	mover:ClearAllPoints()
+	if db.anchor == "free" then
+		local x, y = freeX(), freeY()
+		if growUp then
+			mover:SetPoint("BOTTOMLEFT", UIParent, "CENTER", x, y)
+		else
+			mover:SetPoint("TOPLEFT", UIParent, "CENTER", x, y + height)
+		end
+	else
+		local qpdb = Player.db.profile
+		local position, gap, offset = db.position, db.gap, db.offset
+		local showicons, iconside = db.icons, db.iconside
+		local anchorframe
+		if db.anchor == "focus" and Focus and Focus.Bar then
+			anchorframe = Focus.Bar
+		elseif db.anchor == "target" and Target and Target.Bar then
+			anchorframe = Target.Bar
+		else -- L["Player"]
+			anchorframe = Player.Bar
+		end
+
+		if position == "top" then
+			mover:SetPoint("BOTTOM", anchorframe, "TOP", 0, gap)
+		elseif position == "bottom" then
+			mover:SetPoint("TOP", anchorframe, "BOTTOM", 0, -1 * gap)
+		elseif position == "topright" then
+			mover:SetPoint("BOTTOMRIGHT", anchorframe, "TOPRIGHT", -1 * offset, gap)
+		elseif position == "bottomright" then
+			mover:SetPoint("TOPRIGHT", anchorframe, "BOTTOMRIGHT", -1 * offset, -1 * gap)
+		elseif position == "topleft" then
+			mover:SetPoint("BOTTOMLEFT", anchorframe, "TOPLEFT", offset, gap)
+		elseif position == "bottomleft" then
+			mover:SetPoint("TOPLEFT", anchorframe, "BOTTOMLEFT", offset, -1 * gap)
+		elseif position == "leftup" then
+			if iconside == "right" and showicons then
+				offset = offset + db.height
+			end
+			if db.raidiconside == "right" and db.raidicons then
+				offset = offset + db.height
+			end
+			if qpdb.iconposition == "left" and not qpdb.hideicon then
+				offset = offset + qpdb.h
+			end
+			mover:SetPoint("BOTTOMRIGHT", anchorframe, "BOTTOMLEFT", -1 * offset, gap)
+		elseif position == "leftdown" then
+			if iconside == "right" and showicons then
+				offset = offset + db.height
+			end
+			if db.raidiconside == "right" and db.raidicons then
+				offset = offset + db.height
+			end
+			if qpdb.iconposition == "left" and not qpdb.hideicon then
+				offset = offset + qpdb.h
+			end
+			mover:SetPoint("TOPRIGHT", anchorframe, "TOPLEFT", -3 * offset, -1 * gap)
+		elseif position == "rightup" then
+			if iconside == "left" and showicons then
+				offset = offset + db.height
+			end
+			if db.raidiconside == "left" and db.raidicons then
+				offset = offset + db.height
+			end
+			if qpdb.iconposition == "right" and not qpdb.hideicon then
+				offset = offset + qpdb.h
+			end
+			mover:SetPoint("BOTTOMLEFT", anchorframe, "BOTTOMRIGHT", offset, gap)
+		elseif position == "rightdown" then
+			if iconside == "left" and showicons then
+				offset = offset + db.height
+			end
+			if db.raidiconside == "left" and db.raidicons then
+				offset = offset + db.height
+			end
+			if qpdb.iconposition == "right" and not qpdb.hideicon then
+				offset = offset + qpdb.h
+			end
+			mover:SetPoint("TOPLEFT", anchorframe, "TOPRIGHT", offset, -1 * gap)
+		end
+	end
+
+	local tex = media:Fetch("statusbar", db.texture)
+	local font = media:Fetch("font", db.font)
+	for i, row in ipairs(mover.rows) do
+		row:SetSize(width, height)
+		row:ClearAllPoints()
+		local offset = (i - 1) * (height + spacing)
+		if growUp then
+			row:SetPoint("BOTTOMLEFT", mover, "BOTTOMLEFT", 0, offset)
+		else
+			row:SetPoint("TOPLEFT", mover, "TOPLEFT", 0, -offset)
+		end
+		row:SetStatusBarTexture(tex)
+		if i == 2 then
+			row:SetStatusBarColor(unpack(db.noInterruptColor))
+		else
+			row:SetStatusBarColor(unpack(db.barcolor))
+		end
+		row:SetValue(0.7)
+		if db.icons then
+			row.icon:SetSize(height, height)
+			row.icon:SetTexture("Interface\\Icons\\Temp")
+			row.icon:ClearAllPoints()
+			if db.iconside == "left" then
+				row.icon:SetPoint("RIGHT", row, "LEFT", -1, 0)
+			else
+				row.icon:SetPoint("LEFT", row, "RIGHT", 1, 0)
+			end
+			row.icon:Show()
+		else
+			row.icon:Hide()
+		end
+		for _, fontString in ipairs({ row.name, row.time }) do
+			Util.ApplyFontStyle(fontString, font, db.fontsize, db.fontOutline, db.fontShadowColor, db.fontShadowOffsetX, db.fontShadowOffsetY)
+			fontString:SetTextColor(unpack(db.textcolor))
+		end
+		row.name:ClearAllPoints()
+		row.name:SetPoint("LEFT", row, "LEFT", 2, 0)
+		row.name:SetJustifyH("LEFT")
+		local topIndex = growUp and rows or 1
+		local name = i == topIndex and L["Enemy CastBars"] or ("nameplate" .. i)
+		if db.targetname and i ~= topIndex then
+			if db.targetnamestyle == "on" then
+				name = L["%s on %s"]:format(name, L["Target"])
+			else
+				name = ("%s -> %s"):format(name, L["Target"])
+			end
+		end
+		row.name:SetText(name)
+		row.name:SetShown(db.nametext)
+		row.time:ClearAllPoints()
+		row.time:SetPoint("RIGHT", row, "RIGHT", -2, 0)
+		row.time:SetJustifyH("RIGHT")
+		row.time:SetText("1.5")
+		row.time:SetShown(db.timetext)
+	end
+end
+
+function Enemy:SetMoverLocked(lock)
+	locked = lock
+	ensureMover()
+	mover:EnableMouse(not lock and db.anchor == "free")
+	mover:SetShown(not lock)
+	if not lock then
+		positionMover()
+	end
+	self:UpdateBars()
+end
+
+function Enemy:Unlock()
+	if not self:IsEnabled() then return end
+	self:SetMoverLocked(false)
+end
+
+function Enemy:Lock()
+	if not self:IsEnabled() then return end
+	self:SetMoverLocked(true)
+end
+
+local function flushUpdate()
+	if not updatePending then return end
+	updatePending = false
+	if Enemy:IsEnabled() then
+		Enemy:UpdateBars()
+	end
+end
+
+local function scheduleUpdate()
+	if not updatePending then
+		updatePending = true
+		C_Timer.After(0, flushUpdate)
 	end
 end
 
@@ -121,137 +439,270 @@ function Enemy:OnInitialize()
 end
 
 function Enemy:OnEnable()
-	self:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED", "CLEUHandler")
+	self:RegisterEvent("UNIT_SPELLCAST_START")
+	self:RegisterEvent("UNIT_SPELLCAST_CHANNEL_START")
+	self:RegisterEvent("UNIT_SPELLCAST_STOP")
+	self:RegisterEvent("UNIT_SPELLCAST_CHANNEL_STOP")
+	self:RegisterEvent("UNIT_SPELLCAST_INTERRUPTED")
+	self:RegisterEvent("UNIT_SPELLCAST_FAILED")
+	self:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
+	self:RegisterEvent("NAME_PLATE_UNIT_REMOVED")
+	self:RegisterEvent("PLAYER_REGEN_ENABLED")
+	self:RegisterEvent("PLAYER_DEAD")
+	self:RegisterEvent("RAID_TARGET_UPDATE")
+	-- No API exposes channel targets, best effort via the current target
+	self:RegisterEvent("UNIT_TARGET")
+
 	media.RegisterCallback(self, "LibSharedMedia_SetGlobal", function(mtype, override)
 		if mtype == "statusbar" then
-			for i, v in pairs(castbars) do
-				v:SetStatusBarTexture(media:Fetch("statusbar", override))
+			local tex = media:Fetch("statusbar", override)
+			for i = 1, #castbars do
+				castbars[i]:SetStatusBarTexture(tex)
 			end
 		end
 	end)
 
 	media.RegisterCallback(self, "LibSharedMedia_Registered", function(mtype, key)
 		if mtype == "statusbar" and key == db.texture then
-			for i, v in pairs(castbars) do
-				v:SetStatusBarTexture(media:Fetch("statusbar", db.texture))
+			local tex = media:Fetch("statusbar", db.texture)
+			for i = 1, #castbars do
+				castbars[i]:SetStatusBarTexture(tex)
 			end
 		end
 	end)
 
 	self:ApplySettings()
+
+	-- Pre-allocate initial bar slots out of combat so normal combat casts never create frames.
+	for i = 1, INITIAL_BAR_POOL do
+		local _ = castbars[i]
+	end
 end
 
 function Enemy:OnDisable()
 	self:UnregisterAllEvents()
-	castbars[1].Hide = nil
-	castbars[1]:EnableMouse(false)
-	castbars[1]:SetScript("OnDragStart", nil)
-	castbars[1]:SetScript("OnDragStop", nil)
+	updatePending = false
+	wipe(activeUnits)
 
-	for _, v in pairs(castbars) do
-		v:Hide()
+	if mover then
+		locked = true
+		mover:EnableMouse(false)
+		mover:Hide()
+	end
+
+	for i = 1, #castbars do
+		castbars[i]:Hide()
 	end
 
 	media.UnregisterCallback(self, "LibSharedMedia_SetGlobal")
 	media.UnregisterCallback(self, "LibSharedMedia_Registered")
 end
 
-function Enemy:CLEUHandler()
-	if db.instanceonly and not IsInInstance() then return end
-	local timestamp, event, hideCaster, sGUID, sName, sFlags, sRaidFlags, dGUID, dName, dFlags, dRaidFlags, spellId, spellName = CombatLogGetCurrentEventInfo()
-	if
-		bit_band(sFlags, COMBATLOG_OBJECT_REACTION_FRIENDLY) == COMBATLOG_OBJECT_REACTION_FRIENDLY or
-		bit_band(sFlags, COMBATLOG_OBJECT_CONTROL_NPC) == 0
-	then
-		return
-	end
-	if event == "SPELL_CAST_START" then
-		if not casts[sGUID] then
-			casts[sGUID] = new()
-		end
-		local texture, castTime, _
-		if C_Spell and C_Spell.GetSpellInfo then
-			local info = C_Spell.GetSpellInfo(spellId)
-			if info then
-				texture = info.iconID
-				castTime = info.castTime
-			end
-		else
-			texture, castTime = select(3, GetSpellInfo(spellId))
-		end
-		casts[sGUID].name = sName
-		casts[sGUID].spellName = spellName
-		casts[sGUID].spellId = spellId
-		casts[sGUID].texture = texture
-		casts[sGUID].duration = castTime / 1000 * (1 + (CR_HASTE_SPELL and (GetCombatRatingBonus(CR_HASTE_SPELL) / 100) or 0))
-		casts[sGUID].startTime = GetTime()
-		casts[sGUID].endTime = casts[sGUID].startTime + casts[sGUID].duration
+function Enemy:PLAYER_REGEN_ENABLED()
+	scheduleUpdate()
+end
 
-		self:UpdateBars()
-	elseif event == "SPELL_CAST_FAILED" or event == "SPELL_CAST_SUCCESS" and casts[sGUID] then
-		del(casts[sGUID])
-		casts[sGUID] = nil
-		self:UpdateBars()
+function Enemy:PLAYER_DEAD()
+	updatePending = false
+	wipe(activeUnits)
+	for i = 1, #castbars do
+		castbars[i]:Hide()
 	end
 end
 
-do
-	local function onUpdate(bar)
-		local currentTime = GetTime()
-		local endTime = bar.endTime
+function Enemy:RAID_TARGET_UPDATE()
+	if db.raidicons and next(activeUnits) then
+		scheduleUpdate()
+	end
+end
 
-		if currentTime > endTime then
-			Enemy:UpdateBars()
-		else
-			bar:SetValue(currentTime)
-			bar.TimeText:SetFormattedText(TimeFmt(endTime - currentTime))
+local function setCastText(bar, unit, spellName, isChannel)
+	local targetName
+	if db.targetname then
+		if isChannel then
+			targetName = UnitName(unit .. "target")
+		elseif UnitShouldDisplaySpellTargetName and UnitSpellTargetName then
+			if Util.SafeBoolean(UnitShouldDisplaySpellTargetName(unit), false) then
+				targetName = UnitSpellTargetName(unit)
+			end
+		end
+		-- Never pass a secret string into Ambiguate().
+		if not Util.IsSecret(targetName) and type(targetName) == "string" and targetName ~= "" and Ambiguate then
+			targetName = Ambiguate(targetName, "short")
 		end
 	end
 
-	local function barSorter(a, b)
-		return a.endTime < b.endTime
+	if not db.targetname or (not Util.IsSecret(targetName) and (type(targetName) ~= "string" or targetName == "")) then
+		bar.Text:SetText(spellName)
+		return
+	end
+
+	if C_StringUtil and C_StringUtil.WrapString then
+		local fmt = db.targetnamestyle == "on" and nameTextOnFormat or nameTextArrowFormat
+		if fmt.nameFirst then
+			bar.Text:SetFormattedText("%s%s%s", fmt.before, spellName, C_StringUtil.WrapString(targetName, fmt.between, fmt.after))
+		else
+			bar.Text:SetFormattedText("%s%s%s", C_StringUtil.WrapString(targetName, fmt.before, fmt.between), spellName, fmt.after)
+		end
+	else
+		if db.targetnamestyle == "on" then
+			bar.Text:SetFormattedText(L["%s on %s"], spellName, targetName)
+		else
+			bar.Text:SetFormattedText("%s -> %s", spellName, targetName)
+		end
+	end
+end
+
+function Enemy:UNIT_TARGET(event, unit)
+	if not db.targetname or not unit or not activeUnits[unit] then return end
+	for i = 1, #castbars do
+		local bar = castbars[i]
+		if bar:IsShown() and bar.isChannel and bar.castUnit == unit then
+			setCastText(bar, unit, bar.spellName, true)
+		end
+	end
+end
+
+function Enemy:NAME_PLATE_UNIT_REMOVED(event, unit)
+	if unit and activeUnits[unit] then
+		scheduleUpdate()
+	end
+end
+
+function Enemy:UNIT_SPELLCAST_START(event, unit)
+	if not unit or not unit:match("^nameplate") then return end
+	scheduleUpdate()
+end
+Enemy.UNIT_SPELLCAST_CHANNEL_START = Enemy.UNIT_SPELLCAST_START
+
+-- Ignore stop/succeeded events for units without an active bar (e.g. instant casts).
+function Enemy:UNIT_SPELLCAST_STOP(event, unit)
+	if not unit or not activeUnits[unit] then return end
+	scheduleUpdate()
+end
+Enemy.UNIT_SPELLCAST_CHANNEL_STOP = Enemy.UNIT_SPELLCAST_STOP
+Enemy.UNIT_SPELLCAST_INTERRUPTED = Enemy.UNIT_SPELLCAST_STOP
+Enemy.UNIT_SPELLCAST_FAILED = Enemy.UNIT_SPELLCAST_STOP
+Enemy.UNIT_SPELLCAST_SUCCEEDED = Enemy.UNIT_SPELLCAST_STOP
+
+do
+	local function updateTimeText(bar)
+		local durationObj = bar.durationObj
+		if not durationObj or not db.timetext then return end
+		if durationObj.FormatRemainingDuration and Util.GetTimeFormatter then
+			bar.TimeText:SetText(durationObj:FormatRemainingDuration(Util.GetTimeFormatter(true)))
+		else
+			bar.TimeText:SetFormattedText("%.1f", durationObj:GetRemainingDuration())
+		end
+	end
+
+	local function onUpdate(bar, elapsed)
+		bar.elapsed = (bar.elapsed or 0) + elapsed
+		if bar.elapsed < UPDATE_THROTTLE then
+			return
+		end
+		bar.elapsed = 0
+		updateTimeText(bar)
 	end
 
 	function Enemy:UpdateBars()
-		local tmp = new()
-		local currentTime = GetTime()
-		for guid, details in pairs(casts) do
-			if details.endTime > currentTime then
-				tinsert(tmp, details)
-			end
-		end
-		tsort(tmp, barSorter)
-		for i=1,#tmp do
-			local v = tmp[i]
-			local bar = castbars[i]
+		updatePending = false
+		wipe(activeUnits)
 
-			bar.Text:SetText(v.spellName)
-			bar.Icon:SetTexture(v.texture)
-			bar:SetMinMaxValues(v.startTime, v.endTime)
-			bar.startTime = v.startTime
-			bar.endTime = v.endTime
-			bar:Show()
-			bar:SetScript("OnUpdate", onUpdate)
-		end
-
-		for i = #tmp+1, #castbars do
+		for i = 1, #castbars do
 			castbars[i]:Hide()
 		end
-		del(tmp)
+
+		-- The placeholder mover replaces the real bars while unlocked
+		if not locked then return end
+
+		if UnitIsDeadOrGhost("player") then return end
+		if not UnitAffectingCombat("player") then return end
+
+		if db.instanceonly and not IsInInstance() then return end
+
+		local barIndex = 0
+
+		for i = 1, 40 do -- Max nameplates
+			local unit = "nameplate" .. i
+			if UnitExists(unit) and Util.SafeBoolean(UnitIsEnemy("player", unit), false) and Util.SafeBoolean(UnitAffectingCombat(unit), false) then
+				local spellName, _, texture, _, _, _, _, notInterruptible, spellID = UnitCastingInfo(unit)
+				local isChannel = false
+				local durationObj
+
+				if spellName then
+					durationObj = UnitCastingDuration(unit)
+				else
+					spellName, _, texture, _, _, _, notInterruptible, spellID = UnitChannelInfo(unit)
+					if spellName then
+						isChannel = true
+						durationObj = UnitChannelDuration(unit)
+					end
+				end
+
+				if spellName and durationObj then
+					barIndex = barIndex + 1
+					local bar = castbars[barIndex]
+					activeUnits[unit] = true
+
+					bar.castUnit = unit
+					bar.spellName = spellName
+					bar.isChannel = isChannel
+					bar.elapsed = 0
+					setCastText(bar, unit, spellName, isChannel)
+					bar.Icon:SetTexture(texture)
+
+					local isImportant = false
+					if IsSpellImportant and (Util.IsSecret(spellID) or spellID) then
+						isImportant = IsSpellImportant(spellID)
+					end
+
+					bar:SetMinMaxValues(0, 1)
+					if TIMER_IMMEDIATE and TIMER_REMAINING and TIMER_ELAPSED then
+						bar:SetTimerDuration(durationObj, TIMER_IMMEDIATE, isChannel and TIMER_REMAINING or TIMER_ELAPSED)
+					else
+						bar:SetTimerDuration(durationObj)
+					end
+
+					bar.durationObj = durationObj
+					updateTimeText(bar)
+					if db.timetext then
+						bar:SetScript("OnUpdate", onUpdate)
+					else
+						bar:SetScript("OnUpdate", nil)
+					end
+
+					if db.raidicons then
+						local raidTargetIndex = GetRaidTargetIndex(unit)
+						if Util.IsSecret(raidTargetIndex) or raidTargetIndex then
+							SetRaidTargetIconTexture(bar.RaidIcon, raidTargetIndex)
+							bar.RaidIcon:Show()
+						else
+							bar.RaidIcon:Hide()
+						end
+					else
+						bar.RaidIcon:Hide()
+					end
+
+					if not Util.IsSecret(notInterruptible) then
+						notInterruptible = notInterruptible and true or false
+					end
+					Util.ApplyCastColor(bar, isImportant, importantColorObj, importantNoInterruptColorObj, notInterruptible, noInterruptColorObj, barColorObj)
+
+					bar:Show()
+				end
+			end
+		end
 	end
 end
 
 do
-	local function apply(i, bar, direction)
-		local position, showicons, iconside, gap, spacing, offset
+	function applyBar(i, bar)
+		local showicons = db.icons
+		local iconside = db.iconside
+		local spacing = db.spacing
 		local qpdb = Player.db.profile
-
-		position = db.position
-		showicons = db.icons
-		iconside = db.iconside
-		gap = db.gap
-		spacing = db.spacing
-		offset = db.offset
+		local direction = growsUp() and 1 or -1
 
 		bar:ClearAllPoints()
 		bar:SetStatusBarTexture(media:Fetch("statusbar", db.texture))
@@ -261,97 +712,22 @@ do
 		bar:SetScale(qpdb.scale)
 		bar:SetAlpha(db.alpha)
 
-		if db.anchor == "free" then
-			if i == 1 then
-				bar:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", db.x, db.y)
-				if db.growdirection == "up" then
-					direction = 1
-				else --L["Down"]
-					direction = -1
-				end
+		if i == 1 then
+			local m = ensureMover()
+			if direction == 1 then
+				bar:SetPoint("BOTTOMLEFT", m, "BOTTOMLEFT")
 			else
-				if direction == 1 then
-					bar:SetPoint("BOTTOMRIGHT", castbars[i-1], "TOPRIGHT", 0, spacing)
-				else -- -1
-					bar:SetPoint("TOPRIGHT", castbars[i-1], "BOTTOMRIGHT", 0, -1 * spacing)
-				end
+				bar:SetPoint("TOPLEFT", m, "TOPLEFT")
 			end
 		else
-			if i == 1 then
-				local anchorframe
-				local anchor = db.anchor
-				if anchor == "focus" and Focus and Focus.Bar then
-					anchorframe = Focus.Bar
-				elseif anchor == "target" and Target and Target.Bar then
-					anchorframe = Target.Bar
-				else -- L["Player"]
-					anchorframe = Player.Bar
-				end
-
-				if position == "top" then
-					direction = 1
-					bar:SetPoint("BOTTOM", anchorframe, "TOP", 0, gap)
-				elseif position == "bottom" then
-					direction = -1
-					bar:SetPoint("TOP", anchorframe, "BOTTOM", 0, -1 * gap)
-				elseif position == "topright" then
-					direction = 1
-					bar:SetPoint("BOTTOMRIGHT", anchorframe, "TOPRIGHT", -1 * offset, gap)
-				elseif position == "bottomright" then
-					direction = -1
-					bar:SetPoint("TOPRIGHT", anchorframe, "BOTTOMRIGHT", -1 * offset, -1 * gap)
-				elseif position == "topleft" then
-					direction = 1
-					bar:SetPoint("BOTTOMLEFT", anchorframe, "TOPLEFT", offset, gap)
-				elseif position == "bottomleft" then
-					direction = -1
-					bar:SetPoint("TOPLEFT", anchorframe, "BOTTOMLEFT", offset, -1 * gap)
-				elseif position == "leftup" then
-					if iconside == "right" and showicons then
-						offset = offset + db.height
-					end
-					if qpdb.iconposition == "left" and not qpdb.hideicon then
-						offset = offset + qpdb.h
-					end
-					direction = 1
-					bar:SetPoint("BOTTOMRIGHT", anchorframe, "BOTTOMLEFT", -1 * offset, gap)
-				elseif position == "leftdown" then
-					if iconside == "right" and showicons then
-						offset = offset + db.height
-					end
-					if qpdb.iconposition == "left" and not qpdb.hideicon then
-						offset = offset + qpdb.h
-					end
-					direction = -1
-					bar:SetPoint("TOPRIGHT", anchorframe, "TOPLEFT", -3 * offset, -1 * gap)
-				elseif position == "rightup" then
-					if iconside == "left" and showicons then
-						offset = offset + db.height
-					end
-					if qpdb.iconposition == "right" and not qpdb.hideicon then
-						offset = offset + qpdb.h
-					end
-					direction = 1
-					bar:SetPoint("BOTTOMLEFT", anchorframe, "BOTTOMRIGHT", offset, gap)
-				elseif position == "rightdown" then
-					if iconside == "left" and showicons then
-						offset = offset + db.height
-					end
-					if qpdb.iconposition == "right" and not qpdb.hideicon then
-						offset = offset + qpdb.h
-					end
-					direction = -1
-					bar:SetPoint("TOPLEFT", anchorframe, "TOPRIGHT", offset, -1 * gap)
-				end
-			else
-				if direction == 1 then
-					bar:SetPoint("BOTTOMRIGHT", castbars[i-1], "TOPRIGHT", 0, spacing)
-				else -- -1
-					bar:SetPoint("TOPRIGHT", castbars[i-1], "BOTTOMRIGHT", 0, -1 * spacing)
-				end
+			if direction == 1 then
+				bar:SetPoint("BOTTOMRIGHT", castbars[i - 1], "TOPRIGHT", 0, spacing)
+			else -- -1
+				bar:SetPoint("TOPRIGHT", castbars[i - 1], "BOTTOMRIGHT", 0, -1 * spacing)
 			end
 		end
 
+		local font = media:Fetch("font", db.font)
 		local timetext = bar.TimeText
 		if db.timetext then
 			timetext:Show()
@@ -362,17 +738,12 @@ do
 		else
 			timetext:Hide()
 		end
-		timetext:SetFont(media:Fetch("font", db.font), db.fontsize)
-		timetext:SetShadowColor( 0, 0, 0, 1)
-		timetext:SetShadowOffset( 0.8, -0.8 )
+		Util.ApplyFontStyle(timetext, font, db.fontsize, db.fontOutline, db.fontShadowColor, db.fontShadowOffsetX, db.fontShadowOffsetY)
 		timetext:SetTextColor(unpack(db.textcolor))
 		timetext:SetNonSpaceWrap(false)
 		timetext:SetHeight(db.height)
 
-		local temptext = timetext:GetText()
-		timetext:SetText("10.0")
-		local normaltimewidth = timetext:GetStringWidth()
-		timetext:SetText(temptext)
+		local normaltimewidth = db.fontsize * 3
 
 		local text = bar.Text
 		if db.nametext then
@@ -388,9 +759,7 @@ do
 		else
 			text:Hide()
 		end
-		text:SetFont(media:Fetch("font", db.font), db.fontsize)
-		text:SetShadowColor( 0, 0, 0, 1)
-		text:SetShadowOffset( 0.8, -0.8 )
+		Util.ApplyFontStyle(text, font, db.fontsize, db.fontOutline, db.fontShadowColor, db.fontShadowOffsetX, db.fontShadowOffsetY)
 		text:SetTextColor(unpack(db.textcolor))
 		text:SetNonSpaceWrap(false)
 		text:SetHeight(db.height)
@@ -398,8 +767,8 @@ do
 		local icon = bar.Icon
 		if showicons then
 			icon:Show()
-			icon:SetWidth(db.height-1)
-			icon:SetHeight(db.height-1)
+			icon:SetWidth(db.height - 1)
+			icon:SetHeight(db.height - 1)
 			icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
 			icon:ClearAllPoints()
 			if iconside == "left" then
@@ -411,48 +780,67 @@ do
 			icon:Hide()
 		end
 
-		return direction
+		local raidIcon = bar.RaidIcon
+		if db.raidicons then
+			local raidIconSize = db.height - 1
+			raidIcon:SetWidth(raidIconSize)
+			raidIcon:SetHeight(raidIconSize)
+			raidIcon:ClearAllPoints()
+			if db.raidiconside == "left" then
+				if showicons and iconside == "left" then
+					raidIcon:SetPoint("RIGHT", icon, "LEFT", -1, 0)
+				else
+					raidIcon:SetPoint("RIGHT", bar, "LEFT", -1, 0)
+				end
+			else
+				if showicons and iconside == "right" then
+					raidIcon:SetPoint("LEFT", icon, "RIGHT", 1, 0)
+				else
+					raidIcon:SetPoint("LEFT", bar, "RIGHT", 1, 0)
+				end
+			end
+		else
+			raidIcon:Hide()
+		end
 	end
 
 	function Enemy:ApplySettings()
 		db = self.db.profile
+
+		local br, bg, bb = unpack(db.barcolor)
+		barColorObj = CreateColor(br, bg, bb, 1)
+		local nr, ng, nb = unpack(db.noInterruptColor)
+		noInterruptColorObj = CreateColor(nr, ng, nb, 1)
+		local ir, ig, ib = unpack(db.importantColor)
+		importantColorObj = CreateColor(ir, ig, ib, 1)
+		local xr, xg, xb = unpack(db.importantNoInterruptColor)
+		importantNoInterruptColorObj = CreateColor(xr, xg, xb, 1)
+
+		if not db.centerpos then
+			db.centerpos = true
+			if db.x ~= nil then db.x = db.x - UIParent:GetWidth() / 2 end
+			if db.y ~= nil then db.y = db.y - UIParent:GetHeight() / 2 end
+		end
+
 		if self:IsEnabled() then
-			local direction
-			if db.anchor ~= "free" then
-				castbars[1].Hide = nil
-				castbars[1]:EnableMouse(false)
-				castbars[1]:SetScript("OnDragStart", nil)
-				castbars[1]:SetScript("OnDragStop", nil)
-			end
-			for i, v in pairs(castbars) do
-				direction = apply(i, v, direction)
+			ensureMover()
+			positionMover()
+			mover:SetShown(not locked)
+			mover:EnableMouse(not locked and db.anchor == "free")
+			for i = 1, #castbars do
+				applyBar(i, castbars[i])
 			end
 		end
 	end
 end
 
 do
-
 	local function getfreeoptionshidden()
 		return db.anchor ~= "free"
 	end
 
 	local function getnotfreeoptionshidden()
 		return db.anchor == "free"
-	end
-
-	local function dragstart()
-		castbars[1]:StartMoving()
-	end
-
-	local function dragstop()
-		db.x = castbars[1]:GetLeft()
-		db.y = castbars[1]:GetBottom()
-		castbars[1]:StopMovingOrSizing()
-	end
-
-	local function nothing()
-		castbars[1]:SetAlpha(db.alpha)
 	end
 
 	local positions = {
@@ -528,21 +916,7 @@ do
 									return locked
 								end,
 								set = function(info, v)
-									if v then
-										castbars[1].Hide = nil
-										castbars[1]:EnableMouse(false)
-										castbars[1]:SetScript("OnDragStart", nil)
-										castbars[1]:SetScript("OnDragStop", nil)
-										Enemy:UpdateBars()
-									else
-										castbars[1]:Show()
-										castbars[1]:EnableMouse(true)
-										castbars[1]:SetScript("OnDragStart", dragstart)
-										castbars[1]:SetScript("OnDragStop", dragstop)
-										castbars[1]:SetAlpha(1)
-										castbars[1].Hide = nothing
-									end
-									locked = v
+									Enemy:SetMoverLocked(v)
 								end,
 								hidden = getfreeoptionshidden,
 								order = 98,
@@ -565,7 +939,8 @@ do
 								type = "range",
 								name = L["X"],
 								desc = L["Set an exact X value for this bar's position."],
-								min = 0, max = 2560, bigStep = 1,
+								min = -2560, max = 2560, bigStep = 1,
+								get = function() return freeX() end,
 								order = 103,
 								hidden = getfreeoptionshidden,
 							},
@@ -573,7 +948,8 @@ do
 								type = "range",
 								name = L["Y"],
 								desc = L["Set an exact Y value for this bar's position."],
-								min = 0, max = 1600, bigStep = 1,
+								min = -1600, max = 1600, bigStep = 1,
+								get = function() return freeY() end,
 								order = 103,
 								hidden = getfreeoptionshidden,
 							},
@@ -616,16 +992,39 @@ do
 							},
 							icons = {
 								type = "toggle",
-								name = L["Show Icons"],
-								desc = L["Show icons on the bars"],
+								name = L["Spell Icon"],
+								desc = L["Show the icon of the spell being cast"],
 								order = 110,
 							},
 							iconside = {
 								type = "select",
-								name = L["Icon Position"],
+								name = L["Spell Icon Position"],
 								desc = L["Set the side of the bar that the icon appears on"],
 								values = {["left"] = L["Left"], ["right"] = L["Right"]},
 								order = 111,
+							},
+							nl4b = {
+								type = "description",
+								name = "",
+								order = 111.1,
+							},
+							raidicons = {
+								type = "toggle",
+								name = L["Raid Marker"],
+								desc = L["Show raid target markers on the cast bars"],
+								order = 111.5,
+							},
+							raidiconside = {
+								type = "select",
+								name = L["Raid Marker Position"],
+								desc = L["Set the side of the bar that the raid icon appears on"],
+								values = {["left"] = L["Left"], ["right"] = L["Right"]},
+								order = 111.6,
+							},
+							nl4c = {
+								type = "description",
+								name = "",
+								order = 111.7,
 							},
 							texture = {
 								type = "select",
@@ -643,17 +1042,41 @@ do
 								set = setColor,
 								order = 113,
 							},
+							noInterruptColor = {
+								type = "color",
+								name = L["Uninterruptible Color"],
+								desc = L["Set the color of the bars for uninterruptible casts"],
+								get = getColor,
+								set = setColor,
+								order = 114,
+							},
+							importantColor = {
+								type = "color",
+								name = L["Important Color"],
+								desc = L["Set the color of the bars for important casts"],
+								get = getColor,
+								set = setColor,
+								order = 114.2,
+							},
+							importantNoInterruptColor = {
+								type = "color",
+								name = L["Important Uninterruptible Color"],
+								desc = L["Set the color of the bars for important uninterruptible casts"],
+								get = getColor,
+								set = setColor,
+								order = 114.4,
+							},
 							nl5 = {
 								type = "description",
 								name = "",
-								order = 114,
+								order = 115,
 							},
 							width = {
 								type = "range",
 								name = L["Bar Width"],
 								desc = L["Set the width of the bars"],
 								min = 50, max = 300, step = 1,
-								order = 115,
+								order = 116,
 							},
 							height = {
 								type = "range",
@@ -687,6 +1110,21 @@ do
 								desc = L["Display the time remaining on the bars"],
 								order = 121,
 							},
+							targetname = {
+								type = "toggle",
+								name = L["Show Target Name"],
+								desc = L["Display target name of spellcasts after spell name"],
+								disabled = function() return not db.nametext end,
+								order = 121.5,
+							},
+							targetnamestyle = {
+								type = "select",
+								name = L["Target Name Style"],
+								desc = L["How to display target name of spellcasts after spell name"],
+								values = {["default"] = L["Spell -> Target"], ["on"] = L["Spell on Target"]},
+								disabled = function() return not db.targetname or not db.nametext end,
+								order = 121.6,
+							},
 							font = {
 								type = "select",
 								dialogControl = "LSM30_Font",
@@ -702,13 +1140,46 @@ do
 								min = 3, max = 15, step = 1,
 								order = 123,
 							},
+							fontOutline = {
+								type = "select",
+								name = L["Font Outline"],
+								desc = L["Font Outline"],
+								values = {["SHADOW"] = L["Shadow"], [""] = L["None"], ["OUTLINE"] = L["Outline"], ["THICKOUTLINE"] = L["Thick Outline"]},
+								order = 124,
+							},
+							fontShadowColor = {
+								type = "color",
+								name = L["Shadow Color"],
+								desc = L["Shadow Color"],
+								hasAlpha = true,
+								get = getColor,
+								set = setColor,
+								disabled = function() return db.fontOutline ~= "SHADOW" end,
+								order = 125,
+							},
+							fontShadowOffsetX = {
+								type = "range",
+								name = L["Shadow X Offset"],
+								desc = L["Shadow X Offset"],
+								min = -5, max = 5, step = 0.1,
+								disabled = function() return db.fontOutline ~= "SHADOW" end,
+								order = 126,
+							},
+							fontShadowOffsetY = {
+								type = "range",
+								name = L["Shadow Y Offset"],
+								desc = L["Shadow Y Offset"],
+								min = -5, max = 5, step = 0.1,
+								disabled = function() return db.fontOutline ~= "SHADOW" end,
+								order = 127,
+							},
 							textcolor = {
 								type = "color",
 								name = L["Text Color"],
 								desc = L["Set the color of the text for the bars"],
 								get = getColor,
 								set = setColor,
-								order = 124,
+								order = 128,
 							},
 						}
 					},

@@ -18,43 +18,191 @@
 ]]
 local Quartz3 = LibStub("AceAddon-3.0"):GetAddon("Quartz3")
 local L = LibStub("AceLocale-3.0"):GetLocale("Quartz3")
+local AceGUI = LibStub("AceGUI-3.0", true)
 
 local MODNAME = "Range"
 local Range = Quartz3:NewModule(MODNAME)
 local Player = Quartz3:GetModule("Player")
 
+----------------------------
+-- Upvalues
+local CreateFrame, UIParent = CreateFrame, UIParent
+local UnitExists, UnitCanAssist, UnitCanAttack = UnitExists, UnitCanAssist, UnitCanAttack
+local UnitInRange, UnitName, UnitCastingInfo = UnitInRange, UnitName, UnitCastingInfo
+local unpack, select, ipairs, tostring, tonumber, type = unpack, select, ipairs, tostring, tonumber, type
+local format, strtrim = string.format, strtrim
+
 local IsSpellInRange = C_Spell.IsSpellInRange
+local GetSpellName = C_Spell.GetSpellName
+local GetSpellTexture = C_Spell.GetSpellTexture
+local IsSpellKnown = C_SpellBook and C_SpellBook.IsSpellKnown
+local IsPlayerSpell = IsPlayerSpell
+local InCombatLockdown = InCombatLockdown
+local Util = Quartz3.Util
 
-local f, OnUpdate, db, getOptions, spell, target, modified, r, g, b, castBar
+----------------------------
+-- Class spell table (spell IDs, locale-independent)
+local classSpells = Quartz3.IsForever and {
+	friendly = {
+		["PRIEST"]      = { 17, 527 },               -- PW:Shield, Dispel Magic
+		["DRUID"]       = { 8936 },                  -- Regrowth
+		["PALADIN"]     = { 19750 },                 -- Flash of Light
+		["SHAMAN"]      = { 331 },                   -- Healing Wave
+		["WARLOCK"]     = { 5697 },                  -- Unending Breath
+		["MAGE"]        = { 130 },                   -- Slow Fall
+		-- WARRIOR / HUNTER / ROGUE: no friendly range spell, falls back to UnitInRange
+	},
+	hostile = {
+		["DRUID"]       = { 8921, 5176 },            -- Moonfire, Wrath
+		["HUNTER"]      = { 3044, 1978, 75 },        -- Arcane Shot, Serpent Sting, Auto Shot
+		["MAGE"]        = { 116, 133 },              -- Frostbolt, Fireball
+		["PALADIN"]     = { 20271 },                 -- Judgement
+		["PRIEST"]      = { 585 },                   -- Smite
+		["ROGUE"]       = { 2764, 2480, 7918, 7919 },-- Throw, Shoot (bow, gun, crossbow)
+		["SHAMAN"]      = { 403 },                   -- Lightning Bolt
+		["WARLOCK"]     = { 686 },                   -- Shadow Bolt
+		["WARRIOR"]     = { 355, 100 },              -- Taunt, Charge
+	},
+} or {
+	friendly = {
+		["PRIEST"]      = { 17, 527 },               -- PW:Shield, Purify
+		["DRUID"]       = { 8936 },                  -- Regrowth
+		["PALADIN"]     = { 19750 },                 -- Flash of Light
+		["SHAMAN"]      = { 8004 },                  -- Healing Surge
+		["WARLOCK"]     = { 5697 },                  -- Unending Breath
+		-- DEATHKNIGHT: no reliable friendly range spell, falls back to UnitInRange
+		["MONK"]        = { 115450 },                -- Detox
+		["MAGE"]        = { 130 },                   -- Slow Fall
+		["WARRIOR"]     = { 3411 },                  -- Intervene
+		["EVOKER"]      = { 361469 },                -- Living Flame
+	},
+	hostile = {
+		["DEATHKNIGHT"] = { 47541, 49576 },          -- Death Coil, Death Grip
+		["DEMONHUNTER"] = { 185123 },                -- Throw Glaive
+		["DRUID"]       = { 8921 },                  -- Moonfire
+		["HUNTER"]      = { 193455, 19434, 193265 }, -- Cobra Shot, Aimed Shot, Hatchet Toss
+		["MAGE"]        = { 116, 30451, 133 },       -- Frostbolt, Arcane Blast, Fireball
+		["MONK"]        = { 115546 },                -- Provoke
+		["PALADIN"]     = { 62124 },                 -- Hand of Reckoning
+		["PRIEST"]      = { 585 },                   -- Smite
+		["ROGUE"]       = { 185565, 185763, 114014 },-- Poisoned Knife, Pistol Shot, Shuriken Toss
+		["SHAMAN"]      = { 188196 },                -- Lightning Bolt
+		["WARLOCK"]     = { 686 },                   -- Shadow Bolt
+		["WARRIOR"]     = { 355 },                   -- Taunt
+		["EVOKER"]      = { 361469 },                -- Living Flame
+	},
+}
 
-local defaults ={
+----------------------------
+-- State
+local playerClass = select(2, UnitClass("player"))
+local rangeSpells = { friendly = nil, hostile = nil }
+
+local f, OnUpdate, db, getOptions, castBar
+local rangeOverlay, rangeCheckedFrame
+local selfCast = false
+local cacheTimer, cachePending
+local sincelast = 0
+local REFRESHTIME = 0.25
+
+local defaults = {
 	profile = {
-		rangecolor = {1, 1, 1},
+		rangecolor = { 1, 1, 1 },
+		spells = { friendly = {}, hostile = {} },
 	}
 }
 
-do
-	local refreshtime = 0.25
-	local sincelast = 0
-	function OnUpdate(frame, elapsed)
-		sincelast = sincelast + elapsed
-		if sincelast >= refreshtime then
-			sincelast = 0
-			if not castBar:IsVisible() or Player.Bar.fadeOut then
-				return f:SetScript("OnUpdate", nil)
-			end
-			-- nil if the range can not be checked
-			if IsSpellInRange(spell, target) == false then
-				r, g, b = castBar:GetStatusBarColor()
-				modified = true
-				castBar:SetStatusBarColor(unpack(db.rangecolor))
-			elseif modified then
-				castBar:SetStatusBarColor(r,g,b)
-				modified, r, g, b = nil, nil, nil, nil
+----------------------------
+-- Spell cache
+local function usableSpell(spellID)
+	if not spellID then return nil end
+	-- Check spell-known rather than IsSpellUsable so OOM, death, missing ammo/reagent, or wrong stance never drops the spell.
+	local known = (IsSpellKnown and IsSpellKnown(spellID)) or (IsPlayerSpell and IsPlayerSpell(spellID))
+	if not known then
+		return nil
+	end
+	-- Forever keeps spell ranks: the name resolves to the highest known rank, the ID would test rank 1 only.
+	return Quartz3.IsForever and GetSpellName(spellID) or spellID
+end
+
+local function updateSpellCache()
+	for _, category in ipairs({ "friendly", "hostile" }) do
+		local custom = db.spells[category][playerClass]
+		local spell = custom and usableSpell(custom) or nil
+		local spellList = classSpells[category][playerClass]
+		if not spell and spellList then
+			for _, spellID in ipairs(spellList) do
+				spell = usableSpell(spellID)
+				if spell then
+					break
+				end
 			end
 		end
+		rangeSpells[category] = spell
 	end
 end
+
+----------------------------
+-- Overlay setup (called once when castBar is first available)
+local function setupOverlay()
+	if rangeOverlay then return end
+
+	-- Nested alpha holders let the secret UnitInRange booleans drive the overlay without being tested.
+	rangeCheckedFrame = CreateFrame("Frame", nil, castBar)
+	rangeCheckedFrame:SetAllPoints(castBar:GetStatusBarTexture())
+	rangeCheckedFrame:SetAlpha(1)
+
+	rangeOverlay = rangeCheckedFrame:CreateTexture(nil, "OVERLAY")
+	rangeOverlay:SetAllPoints(rangeCheckedFrame)
+	rangeOverlay:SetColorTexture(1, 1, 1)
+	rangeOverlay:SetVertexColor(unpack(db.rangecolor))
+	rangeOverlay:SetAlpha(0)
+end
+
+----------------------------
+-- OnUpdate (range polling during active cast)
+function OnUpdate(frame, elapsed)
+	if not castBar:IsVisible() or Player.Bar.fadeOut then
+		rangeOverlay:SetAlpha(0)
+		rangeCheckedFrame:SetAlpha(1)
+		f:SetScript("OnUpdate", nil)
+		return
+	end
+
+	sincelast = sincelast + elapsed
+	if sincelast < REFRESHTIME then
+		return
+	end
+	sincelast = 0
+
+	local spell
+	if Util.SafeBoolean(UnitCanAssist("player", "target"), false) then
+		spell = rangeSpells.friendly
+	elseif Util.SafeBoolean(UnitCanAttack("player", "target"), false) then
+		spell = rangeSpells.hostile
+	end
+
+	if spell then
+		local result = IsSpellInRange(spell, "target")
+		rangeCheckedFrame:SetAlpha(1)
+		if Util.IsSecret(result) or result ~= nil then
+			rangeOverlay:SetAlphaFromBoolean(result, 0, 1)
+		else
+			rangeOverlay:SetAlpha(0)
+		end
+	elseif UnitExists("target") then
+		-- UnitInRange returns secret booleans.
+		local inRange, checkedRange = UnitInRange("target")
+		rangeCheckedFrame:SetAlphaFromBoolean(checkedRange, 1, 0)
+		rangeOverlay:SetAlphaFromBoolean(inRange, 0, 1)
+	else
+		rangeOverlay:SetAlpha(0)
+		rangeCheckedFrame:SetAlpha(1)
+	end
+end
+
+----------------------------
+-- Module lifecycle
 
 function Range:OnInitialize()
 	self.db = Quartz3.db:RegisterNamespace(MODNAME, defaults)
@@ -70,46 +218,160 @@ function Range:OnEnable()
 	self:RegisterUnitEvent("UNIT_SPELLCAST_SENT", nil, "player")
 	self:RegisterUnitEvent("UNIT_SPELLCAST_START", nil, "player")
 	self:RegisterUnitEvent("UNIT_SPELLCAST_CHANNEL_START", nil, "player")
+	self:RegisterUnitEvent("PLAYER_SPECIALIZATION_CHANGED", "UpdateSpellCache", "player")
+	self:RegisterEvent("PLAYER_ENTERING_WORLD", "ScheduleSpellCache")
+	self:RegisterEvent("PLAYER_REGEN_ENABLED")
+	if Quartz3.IsForever then
+		self:RegisterEvent("SPELLS_CHANGED", "ScheduleSpellCache")
+	end
+	updateSpellCache()
 end
 
 function Range:OnDisable()
 	self:UnregisterAllEvents()
+	f:SetScript("OnUpdate", nil)
+	if cacheTimer then
+		cacheTimer:Cancel()
+		cacheTimer = nil
+	end
+	cachePending = nil
+	if rangeOverlay then
+		rangeOverlay:SetAlpha(0)
+		rangeCheckedFrame:SetAlpha(1)
+	end
 end
 
 function Range:ApplySettings()
 	db = self.db.profile
+	if rangeOverlay then
+		rangeOverlay:SetVertexColor(unpack(db.rangecolor))
+	end
+	self:ScheduleSpellCache()
 end
 
-function Range:UNIT_SPELLCAST_START(event, unit, guid, spellID)
-	if not castBar then
+function Range:UpdateSpellCache()
+	updateSpellCache()
+end
+
+local function rebuildSpellCache()
+	cacheTimer = nil
+	if not Range:IsEnabled() then return end
+	if InCombatLockdown() then
+		cachePending = true
+		return
+	end
+	cachePending = nil
+	updateSpellCache()
+	if f:GetScript("OnUpdate") then
+		OnUpdate(f, REFRESHTIME)
+	end
+end
+
+function Range:ScheduleSpellCache()
+	if InCombatLockdown() then
+		cachePending = true
+	elseif not cacheTimer then
+		cacheTimer = C_Timer.NewTimer(0.25, rebuildSpellCache)
+	end
+end
+
+function Range:PLAYER_REGEN_ENABLED()
+	if cachePending then
+		self:ScheduleSpellCache()
+	end
+end
+
+-- Forever returns the full player name from UnitName("player") but a short target name in the cast payload.
+local function shortName(name)
+	return Quartz3.IsForever and name:match("^[^-]+") or name
+end
+
+-- UnitName("player") is never secret
+function Range:UNIT_SPELLCAST_SENT(event, unit, destName)
+	local playerName = UnitName("player")
+	selfCast = not Util.IsSecret(destName) and type(destName) == "string" and type(playerName) == "string" and shortName(destName) == shortName(playerName)
+end
+
+function Range:UNIT_SPELLCAST_START(event, unit)
+	if not castBar and Player.Bar then
 		castBar = Player.Bar.Bar
 	end
-	if target then
-		spell = spellID
-		modified, r, g, b = nil, nil, nil, nil
-		f:SetScript("OnUpdate", OnUpdate)
+	if castBar then
+		setupOverlay()
+		local isTradeSkill = Util.SafeBoolean(select(6, UnitCastingInfo("player")), false)
+		if selfCast or isTradeSkill or not UnitExists("target") then
+			rangeOverlay:SetAlpha(0)
+			rangeCheckedFrame:SetAlpha(1)
+			f:SetScript("OnUpdate", nil)
+		else
+			sincelast = REFRESHTIME
+			f:SetScript("OnUpdate", OnUpdate)
+		end
 	end
 end
+
 Range.UNIT_SPELLCAST_CHANNEL_START = Range.UNIT_SPELLCAST_START
 
-function Range:UNIT_SPELLCAST_SENT(event, unit, name)
-	if name then
-		if name == UnitName("player") then
-			target = "player"
-		elseif name == UnitName("target") then
-			target = "target"
-		elseif name == UnitName("focus") then
-			target = "focus"
-		else
-			target = nil
-		end
-	else
-		target = nil
-	end
-end
-
+----------------------------
+-- Options UI
 do
 	local options
+
+	local function resolveSpellInput(value)
+		if Util.ResolveSpellInput then
+			return Util.ResolveSpellInput(value)
+		end
+		local trimmed = strtrim(value or "")
+		if trimmed == "" then
+			return nil
+		end
+		local id = tonumber(trimmed)
+		if id and id > 0 and GetSpellName(id) then
+			return id
+		end
+		if C_Spell and C_Spell.GetSpellIDForSpellIdentifier then
+			return C_Spell.GetSpellIDForSpellIdentifier(trimmed)
+		end
+		return nil
+	end
+
+	local function spellOption(category, label, desc, order)
+		local usage = L["Enter a spell ID, a spell name, or shift-click a spell or talent to link it"]
+		local hasWidget = AceGUI and AceGUI:GetWidgetVersion("Quartz3SpellEditBox")
+		return {
+			type = "input",
+			dialogControl = hasWidget and "Quartz3SpellEditBox" or nil,
+			width = "double",
+			name = function()
+				local spell = db.spells[category][playerClass] or rangeSpells[category]
+				if not spell then
+					return label
+				end
+				return format("|T%s:16:16:0:0|t %s (%s)", GetSpellTexture(spell) or 134400, label, GetSpellName(spell) or spell)
+			end,
+			desc = desc .. "\n\n" .. usage,
+			validate = function(info, value)
+				if strtrim(value or "") ~= "" and not resolveSpellInput(value) then
+					return usage
+				end
+				return true
+			end,
+			get = function()
+				local spellID = db.spells[category][playerClass]
+				return spellID and tostring(spellID) or ""
+			end,
+			set = function(info, value)
+				db.spells[category][playerClass] = resolveSpellInput(value)
+				if InCombatLockdown() then
+					cachePending = true
+				else
+					updateSpellCache()
+				end
+			end,
+			order = order,
+		}
+	end
+
 	function getOptions()
 		if not options then
 			options = {
@@ -135,9 +397,21 @@ do
 						name = L["Out of Range Color"],
 						desc = L["Set the color to turn the cast bar when the target is out of range"],
 						get = function() return unpack(db.rangecolor) end,
-						set = function(info, ...) db.rangecolor = {...} end,
+						set = function(info, ...)
+							db.rangecolor = { ... }
+							if rangeOverlay then
+								rangeOverlay:SetVertexColor(unpack(db.rangecolor))
+							end
+						end,
 						order = 101,
 					},
+					spellsbreak = {
+						type = "description",
+						name = "",
+						order = 102,
+					},
+					friendlyspell = spellOption("friendly", L["Friendly Target Spell"], L["Spell used to test the range to friendly targets, for your current class only. Leave empty to use the class default."], 103),
+					hostilespell = spellOption("hostile", L["Hostile Target Spell"], L["Spell used to test the range to hostile targets, for your current class only. Leave empty to use the class default."], 104),
 				},
 			}
 		end

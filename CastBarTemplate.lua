@@ -24,11 +24,12 @@ local media = LibStub("LibSharedMedia-3.0")
 local lsmlist = AceGUIWidgetLSMlists
 
 local WoWRetail = (WOW_PROJECT_ID == WOW_PROJECT_MAINLINE)
-local WoWForever = (WOW_PROJECT_ID == WOW_PROJECT_CAMELOT)
+local WoWForever = Quartz3.IsForever
 local WoWClassic = (WOW_PROJECT_ID == WOW_PROJECT_CLASSIC)
 
 local LibClassicCasterino = WoWClassic and LibStub("LibClassicCasterino", true)
 
+local IsSpellImportant = C_Spell and C_Spell.IsSpellImportant
 local UnitCastingInfo, UnitChannelInfo = UnitCastingInfo, UnitChannelInfo
 if LibClassicCasterino then
 	UnitCastingInfo = function(unit)
@@ -45,6 +46,7 @@ local CastBarTemplate_MT = {__index = CastBarTemplate}
 
 local TimeFmt = Quartz3.Util.TimeFormat
 local GetTimeFormatter = Quartz3.Util.GetTimeFormatter
+local ApplyFontStyle = Quartz3.Util.ApplyFontStyle
 
 local TIMER_ELAPSED = Enum.StatusBarTimerDirection.ElapsedTime
 local TIMER_REMAINING = Enum.StatusBarTimerDirection.RemainingTime
@@ -133,11 +135,26 @@ local function OnUpdate(self)
 		-- a duration with secret values can not tell us if it expired, those casts end through their events
 		if not duration:HasSecretValues() and duration:HasExpired() then
 			self.casting, self.channeling = nil, nil
+			self.isImportant = false
 			self.fadeOut = true
 			self.stopTime = currentTime
+			if self.Bar.ImportantOverlay then
+				self.Bar.ImportantOverlay:Hide()
+			end
+			if self.ImportantBorderOverlay then
+				self.ImportantBorderOverlay:Hide()
+			end
 		end
 	elseif self.fadeOut then
 		self.Spark:Hide()
+		if Quartz3.db.profile.instantfade then
+			local stopTime = self.stopTime
+			if not stopTime or currentTime > stopTime + 0.1 then
+				self.stopTime = nil
+				self:Hide()
+			end
+			return
+		end
 		local alpha
 		local stopTime = self.stopTime
 		if stopTime then
@@ -181,7 +198,7 @@ function CastBarTemplate:SetDuration(duration)
 
 	-- the spark follows the edge of the bar
 	self.Spark:ClearAllPoints()
-	self.Spark:SetPoint("CENTER", self.Bar:GetStatusBarTexture(), "RIGHT", 0, 0)
+	self.Spark:SetPoint("CENTER", self.Bar:GetStatusBarTexture(), "RIGHT", self.sparkOffset or 0, 0)
 
 	if not duration:HasSecretValues() and duration:IsZero() then
 		-- nothing to run: a zero-length cast is complete, a zero-length channel is empty
@@ -202,9 +219,42 @@ function CastBarTemplate:StartTimer(duration, deplete)
 	self.fadeOut = nil
 	self.stopTime = nil
 	self.numStages = nil
+	self.isImportant = false
 
 	self:SetDuration(duration)
-	self.Spark:Show()
+	if Quartz3.db.profile.sparkenabled then
+		self.Spark:Show()
+	else
+		self.Spark:Hide()
+	end
+end
+
+local function ShowsSpellRank(bar)
+	return bar.config.spellrank and Quartz3.IsForever and bar.unit == "player"
+end
+
+local function GetRankText(spellID)
+	local subtext = C_Spell and C_Spell.GetSpellSubtext and C_Spell.GetSpellSubtext(spellID)
+	-- The subtext is "Rank 3" on a ranked spell and "Racial" on a racial, the digit is what tells them apart
+	if not Quartz3.Util.IsSecret(subtext) and subtext and subtext:find("%d") then
+		return " (" .. subtext .. ")"
+	end
+end
+
+local function UpdateSpellRank(self, spellID, name)
+	self.spellRank = GetRankText(spellID)
+	self.rankSpellID = spellID
+	if not Spell or not Spell.CreateFromSpellID then return end
+	local spell = Spell:CreateFromSpellID(spellID)
+	if spell:IsSpellDataCached() then return end
+	-- The subtext comes back empty as long as the spell data isn't loaded
+	spell:ContinueOnSpellLoad(function()
+		local rank = GetRankText(spellID)
+		if rank and self.rankSpellID == spellID and (self.casting or self.channeling) then
+			self.spellRank = rank
+			self:SetNameText(name)
+		end
+	end)
 end
 
 -- Splits a format string that holds the spell name and the target name into the text around
@@ -228,6 +278,9 @@ local nameTextOnFormat = SplitTargetFormat(L["%s on %s"]) or nameTextArrowFormat
 -- C_StringUtil.WrapString leaves out the target together with its text when it is empty,
 -- without the addon having to look at it.
 function CastBarTemplate:SetNameText(name)
+	if self.spellRank and not Quartz3.Util.IsSecret(name) then
+		name = name .. self.spellRank
+	end
 	local target = self.targetName
 	if not self.config.targetname or (not Quartz3.Util.IsSecret(target) and (not target or target == "")) then
 		self.Text:SetText(name)
@@ -242,11 +295,78 @@ function CastBarTemplate:SetNameText(name)
 	end
 end
 
+local function ApplyImportantStyle(self, isImportant, notInterruptible)
+	local db = self.config
+	if not Quartz3.Util.IsSecret(notInterruptible) then
+		notInterruptible = notInterruptible and true or false
+	end
+
+	if db.importantChangeTexture then
+		if not self.Bar.ImportantOverlay then
+			Quartz3:CreateImportantOverlay(self.Bar)
+		end
+		local ir, ig, ib = unpack(db.importantColor)
+		local xr, xg, xb = unpack(db.importantNoInterruptColor)
+		Quartz3:SetImportantOverlay(self.Bar, isImportant, media:Fetch("statusbar", db.importantTexture), notInterruptible, CreateColor(ir, ig, ib, 1), CreateColor(xr, xg, xb, 1))
+	elseif self.Bar.ImportantOverlay then
+		self.Bar.ImportantOverlay:Hide()
+	end
+
+	local overlay = self.ImportantBorderOverlay
+	if not overlay then return end
+	if db.importantChangeBorder and (Quartz3.Util.IsSecret(isImportant) or isImportant) then
+		local edgeFile = media:Fetch("border", db.importantBorder)
+		local edgeKey = edgeFile or false
+		if overlay._appliedBorder ~= edgeKey then
+			overlay._appliedBorder = edgeKey
+			overlay.backdrop.edgeFile = edgeFile
+			overlay.backdropInfo = overlay.backdrop
+			overlay:ApplyBackdrop()
+		end
+		local r, g, b = unpack(db.importantBorderColor)
+		overlay:SetBackdropBorderColor(r, g, b, db.importantBorderAlpha)
+		overlay:SetBackdropColor(0, 0, 0, 0)
+		overlay:Show()
+		overlay:SetAlphaFromBoolean(isImportant, 1, 0)
+	else
+		overlay:Hide()
+	end
+end
+
+local function ApplyBarColor(self, notInterruptible)
+	if not (self.casting or self.channeling) then return end
+	local gdb = Quartz3.db.profile
+	local db = self.config
+	local isImportant = false
+	if db.importantChangeColor then
+		isImportant = self.isImportant
+	end
+	local cr, cg, cb = unpack(self.casting and gdb.castingcolor or gdb.channelingcolor)
+	local ir, ig, ib = unpack(db.importantColor)
+	local xr, xg, xb = unpack(db.importantNoInterruptColor)
+	local noInterruptColor
+	if db.noInterruptChangeColor then
+		local nr, ng, nb = unpack(db.noInterruptColor)
+		noInterruptColor = CreateColor(nr, ng, nb, 1)
+	end
+	Quartz3.Util.ApplyCastColor(self.Bar, isImportant, CreateColor(ir, ig, ib, 1), CreateColor(xr, xg, xb, 1), notInterruptible, noInterruptColor, CreateColor(cr, cg, cb, 1))
+end
+
+local function CleanupCastEnd(self)
+	self.isImportant = false
+	self.TimeText:SetText("")
+	if self.Bar.ImportantOverlay then
+		self.Bar.ImportantOverlay:Hide()
+	end
+	if self.ImportantBorderOverlay then
+		self.ImportantBorderOverlay:Hide()
+	end
+end
+
 -- Applies the look of a cast that can not be interrupted.
 -- notInterruptible is a secret boolean for most units. It is never tested here, it is only
 -- handed to functions which pick one of two values from it, so both looks are always set up.
 local function ToggleCastNotInterruptible(self, notInterruptible, init)
-	if self.unit == "player" and not init then return end
 	local db = self.config
 
 	if not Quartz3.Util.IsSecret(notInterruptible) then
@@ -254,16 +374,13 @@ local function ToggleCastNotInterruptible(self, notInterruptible, init)
 	end
 
 	-- color of the bar, while it shows a cast
-	if db.noInterruptChangeColor and (self.casting or self.channeling) then
-		local color = self.casting and Quartz3.db.profile.castingcolor or Quartz3.db.profile.channelingcolor
-		local noInterruptColor = db.noInterruptColor
-		self.Bar:SetStatusBarColor(
-			EvaluateColorValueFromBoolean(notInterruptible, noInterruptColor[1], color[1]),
-			EvaluateColorValueFromBoolean(notInterruptible, noInterruptColor[2], color[2]),
-			EvaluateColorValueFromBoolean(notInterruptible, noInterruptColor[3], color[3]),
-			EvaluateColorValueFromBoolean(notInterruptible, noInterruptColor[4] or 1, color[4] or 1)
-		)
+	ApplyBarColor(self, notInterruptible)
+
+	local isImportant = false
+	if self.casting or self.channeling then
+		isImportant = self.isImportant
 	end
+	ApplyImportantStyle(self, isImportant, notInterruptible)
 
 	-- the regular border, which makes room for the no interrupt border
 	local edgeFile = media:Fetch("border", db.border)
@@ -327,7 +444,7 @@ function CastBarTemplate:UNIT_SPELLCAST_SENT(event, unit, target, guid, spellID)
 	if unit ~= self.unit and not (self.unit == "player" and unit == "vehicle") then
 		return
 	end
-	if target then
+	if Quartz3.Util.IsSecret(target) or target then
 		self.targetName = target
 	else
 		-- auto selfcast? is this needed, even?
@@ -343,11 +460,11 @@ function CastBarTemplate:UNIT_SPELLCAST_START(event, unit, guid, spellID)
 	end
 	local db = self.config
 
-	local spell, displayName, icon, _, notInterruptible, numStages
+	local spell, displayName, icon, _, notInterruptible, numStages, castSpellID
 	if event == "UNIT_SPELLCAST_START" then
-		spell, displayName, icon, _, _, _, _, notInterruptible = UnitCastingInfo(unit)
+		spell, displayName, icon, _, _, _, _, notInterruptible, castSpellID = UnitCastingInfo(unit)
 	else -- self.channeling
-		spell, displayName, icon, _, _, _, notInterruptible, _, _, numStages = UnitChannelInfo(unit)
+		spell, displayName, icon, _, _, _, notInterruptible, castSpellID, _, numStages = UnitChannelInfo(unit)
 		-- channeling spells sometimes just display "Channeling" - this is not wanted
 		displayName = spell
 	end
@@ -358,6 +475,14 @@ function CastBarTemplate:UNIT_SPELLCAST_START(event, unit, guid, spellID)
 	if WoWClassic then
 		notInterruptible = false
 	end
+
+	local isImportant = false
+	if IsSpellImportant and (Quartz3.Util.IsSecret(castSpellID) or castSpellID) then
+		isImportant = IsSpellImportant(castSpellID)
+	end
+	self.isImportant = isImportant
+	-- Before the native timer binds the bars, so the overlay texture is never changed under a running timer.
+	ApplyImportantStyle(self, isImportant, notInterruptible)
 
 	local safeStages = Quartz3.Util.SafeNumber(numStages, 0)
 	local isChargeSpell = safeStages > 0
@@ -382,21 +507,42 @@ function CastBarTemplate:UNIT_SPELLCAST_START(event, unit, guid, spellID)
 
 	self.delay = 0
 	self.fadeOut = nil
+	if guid then
+		self.castGUID = guid
+	end
 	self.numStages = safeStages
-
-	self.Bar:SetStatusBarColor(unpack(self.casting and Quartz3.db.profile.castingcolor or Quartz3.db.profile.channelingcolor))
 
 	self:SetDuration(duration)
 	self:Show()
 	self:SetAlpha(db.alpha)
 
-	if Quartz3.Util.IsSecret(displayName) or displayName then
-		self:SetNameText(displayName)
-	else
-		self:SetNameText(spell)
+	if self.unit ~= "player" then
+		local targetName
+		if db.targetname then
+			if self.channeling then
+				targetName = UnitName(unit .. "target")
+			elseif UnitShouldDisplaySpellTargetName and UnitSpellTargetName and Quartz3.Util.SafeBoolean(UnitShouldDisplaySpellTargetName(unit), false) then
+				targetName = UnitSpellTargetName(unit)
+			end
+			if not Quartz3.Util.IsSecret(targetName) and targetName and Ambiguate then
+				targetName = Ambiguate(targetName, "short")
+			end
+		end
+		self.targetName = targetName
 	end
 
-	self.Spark:Show()
+	local nameText = (Quartz3.Util.IsSecret(displayName) or displayName) and displayName or spell
+	self.spellRank, self.rankSpellID = nil, nil
+	if ShowsSpellRank(self) and not Quartz3.Util.IsSecret(castSpellID) and castSpellID then
+		UpdateSpellRank(self, castSpellID, nameText)
+	end
+	self:SetNameText(nameText)
+
+	if Quartz3.db.profile.sparkenabled then
+		self.Spark:Show()
+	else
+		self.Spark:Hide()
+	end
 
 	if not Quartz3.Util.IsSecret(icon) and (icon == "Interface\\Icons\\Temp" or icon == 136235) and Quartz3.db.profile.hidesamwise then
 		icon = 136243
@@ -433,17 +579,28 @@ function CastBarTemplate:UNIT_SPELLCAST_STOP(event, unit)
 	self.fadeOut = true
 	self.stopTime = GetTime()
 
-	self.TimeText:SetText("")
+	CleanupCastEnd(self)
 
 	call(self, "UNIT_SPELLCAST_STOP", unit)
 end
 CastBarTemplate.UNIT_SPELLCAST_CHANNEL_STOP = CastBarTemplate.UNIT_SPELLCAST_STOP
 CastBarTemplate.UNIT_SPELLCAST_EMPOWER_STOP = CastBarTemplate.UNIT_SPELLCAST_STOP
 
-function CastBarTemplate:UNIT_SPELLCAST_FAILED(event, unit)
-	if self.channeling or self.casting or (unit ~= self.unit and not (self.unit == "player" and unit == "vehicle")) then
+function CastBarTemplate:UNIT_SPELLCAST_FAILED(event, unit, castGUID, spellID)
+	if unit ~= self.unit and not (self.unit == "player" and unit == "vehicle") then
 		return
 	end
+	if not self.castGUID or not castGUID then
+		return
+	end
+	if not Quartz3.Util.IsSecret(castGUID) and not Quartz3.Util.IsSecret(self.castGUID) then
+		if castGUID ~= self.castGUID then return end
+	elseif not (self.channeling or self.casting) then
+		return
+	end
+
+	self.casting, self.channeling, self.chargeSpell = nil, nil, nil
+	self.castGUID = nil
 	self.fadeOut = true
 	if not self.stopTime then
 		self.stopTime = GetTime()
@@ -451,7 +608,7 @@ function CastBarTemplate:UNIT_SPELLCAST_FAILED(event, unit)
 	SetBarValue(self, 1.0)
 	self.Bar:SetStatusBarColor(unpack(Quartz3.db.profile.failcolor))
 
-	self.TimeText:SetText("")
+	CleanupCastEnd(self)
 
 	call(self, "UNIT_SPELLCAST_FAILED", unit)
 end
@@ -468,7 +625,7 @@ function CastBarTemplate:UNIT_SPELLCAST_INTERRUPTED(event, unit)
 	SetBarValue(self, 1.0)
 	self.Bar:SetStatusBarColor(unpack(Quartz3.db.profile.failcolor))
 
-	self.TimeText:SetText("")
+	CleanupCastEnd(self)
 
 	call(self, "UNIT_SPELLCAST_INTERRUPTED", unit)
 end
@@ -524,6 +681,7 @@ function CastBarTemplate:UNIT_SPELLCAST_NOT_INTERRUPTIBLE(event, unit)
 end
 
 function CastBarTemplate:UpdateUnit()
+	self.castGUID = nil
 	if UnitCastingInfo(self.unit) then
 		self:UNIT_SPELLCAST_START("UNIT_SPELLCAST_START", self.unit)
 	elseif UnitChannelInfo(self.unit) then
@@ -554,7 +712,8 @@ function CastBarTemplate:ApplySettings()
 
 	self:SetFrameStrata(db.strata)
 
-	ToggleCastNotInterruptible(self, self.lastNotInterruptible, true)
+	local gdb = Quartz3.db.profile
+	self.sparkOffset = gdb.sparkoffset or 0
 
 	local iconwidth = db.h + db.icongap
 	local iconoffset = db.hideicon and 0 or (iconwidth/2 * (db.iconposition == "left" and 1 or -1))
@@ -570,6 +729,8 @@ function CastBarTemplate:ApplySettings()
 	else
 		self.Bar:SetMinMaxValues(0, 1)
 	end
+
+	ToggleCastNotInterruptible(self, self.lastNotInterruptible, true)
 
 	if db.hidetimetext then
 		self.TimeText:Hide()
@@ -592,22 +753,23 @@ function CastBarTemplate:ApplySettings()
 			self.TimeText:SetJustifyH("RIGHT")
 		end -- L["Cast Start Side"], L["Cast End Side"] -- handled at runtime
 	end
-	self.TimeText:SetFont(media:Fetch("font", db.font), db.timefontsize)
-	self.TimeText:SetShadowColor( 0, 0, 0, 1)
-	self.TimeText:SetShadowOffset( 0.8, -0.8 )
-	self.TimeText:SetTextColor(unpack(Quartz3.db.profile.timetextcolor))
+	ApplyFontStyle(self.TimeText, media:Fetch("font", db.font), db.timefontsize, db.fontOutline, db.fontShadowColor, db.fontShadowOffsetX, db.fontShadowOffsetY)
+	self.TimeText:SetTextColor(unpack(gdb.timetextcolor))
 	self.TimeText:SetNonSpaceWrap(false)
 	self.TimeText:SetHeight(db.h)
 
 	-- the width of the time text is measured on a separate font string,
 	-- the measurements of the time text itself are secret once it showed a secret time
-	self.MeasureText:SetFont(media:Fetch("font", db.font), db.timefontsize)
+	ApplyFontStyle(self.MeasureText, media:Fetch("font", db.font), db.timefontsize, db.fontOutline, db.fontShadowColor, db.fontShadowOffsetX, db.fontShadowOffsetY)
 	if db.hidecasttime then
 		self.MeasureText:SetFormattedText(TimeFmt(10))
 	else
 		self.MeasureText:SetFormattedText("%s / %s", format(TimeFmt(10)), format(TimeFmt(10, true)))
 	end
 	local normaltimewidth = self.MeasureText:GetStringWidth()
+	if Quartz3.Util.IsSecret(normaltimewidth) then
+		normaltimewidth = db.timefontsize * (db.hidecasttime and 3 or 6)
+	end
 
 	if db.hidenametext then
 		self.Text:Hide()
@@ -639,10 +801,8 @@ function CastBarTemplate:ApplySettings()
 			end
 		end
 	end
-	self.Text:SetFont(media:Fetch("font", db.font), db.fontsize)
-	self.Text:SetShadowColor( 0, 0, 0, 1)
-	self.Text:SetShadowOffset( 0.8, -0.8 )
-	self.Text:SetTextColor(unpack(Quartz3.db.profile.spelltextcolor))
+	ApplyFontStyle(self.Text, media:Fetch("font", db.font), db.fontsize, db.fontOutline, db.fontShadowColor, db.fontShadowOffsetX, db.fontShadowOffsetY)
+	self.Text:SetTextColor(unpack(gdb.spelltextcolor))
 	self.Text:SetNonSpaceWrap(false)
 	self.Text:SetHeight(db.h)
 
@@ -662,11 +822,23 @@ function CastBarTemplate:ApplySettings()
 		self.Icon:SetAlpha(db.iconalpha)
 	end
 
-	self.Spark:SetTexture("Interface\\CastingBar\\UI-CastingBar-Spark")
-	self.Spark:SetVertexColor(unpack(Quartz3.db.profile.sparkcolor))
+	self.Spark:SetTexture(media:Fetch("statusbar", gdb.sparktexture))
+	self.Spark:SetVertexColor(unpack(gdb.sparkcolor))
 	self.Spark:SetBlendMode("ADD")
-	self.Spark:SetWidth(20)
-	self.Spark:SetHeight(db.h*2.2)
+	self.Spark:SetWidth(gdb.sparkwidth)
+	local sparkHeight = gdb.sparkheightmode == "custom" and gdb.sparkheight or db.h
+	-- The Blizzard spark texture has built-in transparent padding, compensate to match the visible height
+	if gdb.sparktexture == "Blizzard Spark" then
+		sparkHeight = sparkHeight * 2.2
+	end
+	self.Spark:SetHeight(sparkHeight)
+	if not gdb.sparkenabled then
+		self.Spark:Hide()
+	elseif self.casting or self.channeling then
+		self.Spark:ClearAllPoints()
+		self.Spark:SetPoint("CENTER", self.Bar:GetStatusBarTexture(), "RIGHT", self.sparkOffset, 0)
+		self.Spark:Show()
+	end
 
 	if self.Shield then
 		local scale = (db.h/25)
@@ -759,6 +931,87 @@ do
 		self:SetAlpha(self.config.alpha or 1.0)
 	end
 
+	-- Unlock demo: a fake cast cycle illustrating the configured colors, driven by a separate frame because the bars' own OnUpdate is permanent.
+	local demoBars = {}
+	local demoRank = " (" .. L["Rank %d"]:format(1) .. ")"
+	local demoDriver = CreateFrame("Frame")
+	demoDriver:Hide()
+	demoDriver:SetScript("OnUpdate", function()
+		local gdb = Quartz3.db.profile
+		local now = GetTime()
+		for bar in pairs(demoBars) do
+			if not (bar.casting or bar.channeling) then
+				local db = bar.config
+				local hasNoInterrupt = db.noInterruptChangeColor or db.noInterruptChangeBorder or db.noInterruptShield
+				local hasImportant = (db.importantChangeColor or db.importantChangeTexture or db.importantChangeBorder) and IsSpellImportant
+				local noInterruptEnd = hasNoInterrupt and 6.6 or 4.6
+				local t = (now - bar.demoStart) % (noInterruptEnd + (hasImportant and 2.0 or 0))
+				local value, color, timeText, text, showSpark
+				if t < 2.0 then
+					value, color = t / 2.0, gdb.castingcolor
+					timeText = ("%.1f"):format(2.0 - t)
+					showSpark = true
+				elseif t < 2.6 then
+					value, color, timeText = 1, gdb.completecolor, "0.0"
+				elseif t < 3.8 then
+					value, color = (t - 2.6) / 2.0, gdb.castingcolor
+					timeText = ("%.1f"):format(2.0 - (t - 2.6))
+					showSpark = true
+				elseif t < 4.6 then
+					value, color, timeText = 0.6, gdb.failcolor, ""
+					text = L["INTERRUPTED (%s)"]:format(bar.unit)
+				elseif t < noInterruptEnd then
+					value = (t - 4.6) / 2.0
+					color = db.noInterruptChangeColor and db.noInterruptColor or gdb.castingcolor
+					timeText = ("%.1f"):format(2.0 - (t - 4.6))
+					showSpark = true
+				else
+					value = (t - noInterruptEnd) / 2.0
+					color = db.importantChangeColor and db.importantColor or gdb.castingcolor
+					timeText = ("%.1f"):format(2.0 - (t - noInterruptEnd))
+				end
+
+				local inNoInterrupt = (hasNoInterrupt and t >= 4.6 and t < noInterruptEnd) and true or false
+				if inNoInterrupt ~= bar.demoNoInterrupt then
+					bar.demoNoInterrupt = inNoInterrupt
+					ToggleCastNotInterruptible(bar, inNoInterrupt)
+				end
+				local inImportant = (hasImportant and t >= noInterruptEnd) and true or false
+				if inImportant ~= bar.demoImportant then
+					bar.demoImportant = inImportant
+					ApplyImportantStyle(bar, inImportant, false)
+				end
+
+				bar.Bar:SetMinMaxValues(0, 1)
+				bar.Bar:SetValue(value)
+				bar.Bar:SetStatusBarColor(unpack(color))
+				bar.TimeText:SetText(timeText)
+				if not text then
+					text = bar.unit
+					if ShowsSpellRank(bar) then
+						text = text .. demoRank
+					end
+					if db.targetname then
+						if db.targetnamestyle == "on" then
+							text = L["%s on %s"]:format(text, L["Target"])
+						else
+							text = ("%s -> %s"):format(text, L["Target"])
+						end
+					end
+				end
+				bar.Text:SetText(text)
+
+				if showSpark and gdb.sparkenabled then
+					bar.Spark:ClearAllPoints()
+					bar.Spark:SetPoint("CENTER", bar.Bar:GetStatusBarTexture(), "RIGHT", bar.sparkOffset or 0, 0)
+					bar.Spark:Show()
+				else
+					bar.Spark:Hide()
+				end
+			end
+		end
+	end)
+
 	function CastBarTemplate:Unlock()
 		self:Show()
 		self:EnableMouse(true)
@@ -768,6 +1021,9 @@ do
 		self.Hide = nothing
 		self.Icon:SetTexture("Interface\\Icons\\Temp")
 		self.Text:SetText(self.unit)
+		self.demoStart = GetTime()
+		demoBars[self] = true
+		demoDriver:Show()
 	end
 
 	function CastBarTemplate:Lock()
@@ -775,7 +1031,21 @@ do
 		self:EnableMouse(false)
 		self:SetScript("OnDragStart", nil)
 		self:SetScript("OnDragStop", nil)
+		demoBars[self] = nil
+		if not next(demoBars) then
+			demoDriver:Hide()
+		end
+		if self.demoNoInterrupt then
+			self.demoNoInterrupt = nil
+			ToggleCastNotInterruptible(self, false)
+		end
+		if self.demoImportant then
+			self.demoImportant = nil
+			ApplyImportantStyle(self, false, false)
+		end
+		self.Bar:SetStatusBarColor(unpack(Quartz3.db.profile.castingcolor))
 		if not (self.channeling or self.casting) then
+			self.Spark:Hide()
 			self:Hide()
 		end
 	end
@@ -818,6 +1088,21 @@ do
 	local function noInterruptChangeColor(info)
 		local db = getBar(info).config
 		return not db.noInterruptChangeColor
+	end
+
+	local function importantChangeColor(info)
+		local db = getBar(info).config
+		return not db.importantChangeColor
+	end
+
+	local function importantChangeTexture(info)
+		local db = getBar(info).config
+		return not db.importantChangeTexture
+	end
+
+	local function importantChangeBorder(info)
+		local db = getBar(info).config
+		return not db.importantChangeBorder
 	end
 
 	local function icondisabled(info)
@@ -1025,16 +1310,56 @@ do
 					values = lsmlist.font,
 					order = 399,
 				},
+				fontOutline = {
+					type = "select",
+					name = L["Font Outline"],
+					desc = L["Font Outline"],
+					values = {["SHADOW"] = L["Shadow"], [""] = L["None"], ["OUTLINE"] = L["Outline"], ["THICKOUTLINE"] = L["Thick Outline"]},
+					order = 400,
+				},
+				fontShadowColor = {
+					type = "color",
+					name = L["Shadow Color"],
+					desc = L["Shadow Color"],
+					hasAlpha = true,
+					get = function(info)
+						local bar = getBar(info)
+						return unpack(bar.config.fontShadowColor)
+					end,
+					set = function(info, r, g, b, a)
+						local bar = getBar(info)
+						bar.config.fontShadowColor = {r, g, b, a}
+						bar:ApplySettings()
+					end,
+					disabled = function(info) return getBar(info).config.fontOutline ~= "SHADOW" end,
+					order = 401,
+				},
+				fontShadowOffsetX = {
+					type = "range",
+					name = L["Shadow X Offset"],
+					desc = L["Shadow X Offset"],
+					min = -5, max = 5, step = 0.1,
+					disabled = function(info) return getBar(info).config.fontOutline ~= "SHADOW" end,
+					order = 402,
+				},
+				fontShadowOffsetY = {
+					type = "range",
+					name = L["Shadow Y Offset"],
+					desc = L["Shadow Y Offset"],
+					min = -5, max = 5, step = 0.1,
+					disabled = function(info) return getBar(info).config.fontOutline ~= "SHADOW" end,
+					order = 403,
+				},
 				nlfont = {
 					type = "description",
 					name = "",
-					order = 400,
+					order = 404,
 				},
 				hidenametext = {
 					type = "toggle",
 					name = L["Hide Spell Name"],
 					desc = L["Disable the text that displays the spell name"],
-					order = 401,
+					order = 405,
 				},
 				nametextposition = {
 					type = "select",
@@ -1042,14 +1367,14 @@ do
 					desc = L["Set the alignment of the spell name text"],
 					values = {["left"] = L["Left"], ["right"] = L["Right"], ["center"] = L["Center (CastBar)"], ["centerback"] = L["Center (Backdrop)"]},
 					disabled = hidenametextoptions,
-					order = 404,
+					order = 406,
 				},
 				fontsize = {
 					type = "range",
 					name = L["Spell Name Font Size"],
 					desc = L["Set the size of the spell name text"],
 					min = 7, max = 20, step = 1,
-					order = 405,
+					order = 407,
 					disabled = hidenametextoptions,
 				},
 				nametextx = {
@@ -1058,7 +1383,7 @@ do
 					desc = L["Adjust the X position of the spell name text"],
 					min = -35, max = 35, step = 1,
 					disabled = hidenametextoptions,
-					order = 406,
+					order = 408,
 				},
 				nametexty = {
 					type = "range",
@@ -1066,7 +1391,35 @@ do
 					desc = L["Adjust the Y position of the name text"],
 					min = -35, max = 35, step = 1,
 					disabled = hidenametextoptions,
-					order = 407,
+					order = 409,
+				},
+				nltargetname = {
+					type = "description",
+					name = "",
+					order = 409.5,
+				},
+				targetname = {
+					type = "toggle",
+					name = L["Show Target Name"],
+					desc = L["Display target name of spellcasts after spell name"],
+					disabled = hidenametextoptions,
+					order = 409.6,
+				},
+				targetnamestyle = {
+					type = "select",
+					name = L["Target Name Style"],
+					desc = L["How to display target name of spellcasts after spell name"],
+					values = {["default"] = L["Spell -> Target"], ["on"] = L["Spell on Target"]},
+					disabled = function(info) local db = getBar(info).config return not db.targetname or db.hidenametext end,
+					order = 409.7,
+				},
+				spellrank = {
+					type = "toggle",
+					name = L["Show Spell Rank"],
+					desc = L["Display the rank of the spell after its name"],
+					disabled = hidenametextoptions,
+					hidden = not (Quartz3.IsForever and self.unit == "player"),
+					order = 409.8,
 				},
 				nltimetext = {
 					type = "description",
@@ -1208,6 +1561,86 @@ do
 						},
 					},
 				},
+				importantGroup = {
+					type = "group",
+					name = L["Important cast bars"],
+					dialogInline = true,
+					order = 456,
+					args = {
+						importantChangeColor = {
+							type = "toggle",
+							name = L["Change Color"],
+							desc = L["Change the color of important Cast Bars"],
+							order = 1,
+						},
+						importantColor = {
+							type = "color",
+							name = L["Cast Bar Color"],
+							desc = L["Set the color of the cast bar for important casts"],
+							get = getColor,
+							set = setColor,
+							disabled = importantChangeColor,
+							order = 2,
+						},
+						importantNoInterruptColor = {
+							type = "color",
+							name = L["Uninterruptible Color"],
+							desc = L["Set the color of the cast bar for important casts that cannot be interrupted"],
+							get = getColor,
+							set = setColor,
+							disabled = importantChangeColor,
+							order = 3,
+						},
+						importantChangeTexture = {
+							type = "toggle",
+							name = L["Change Texture"],
+							desc = L["Use a different texture for important casts"],
+							order = 10,
+						},
+						importantTexture = {
+							type = "select",
+							dialogControl = "LSM30_Statusbar",
+							name = L["Texture"],
+							desc = L["Set the texture of the cast bar for important casts"],
+							values = lsmlist.statusbar,
+							disabled = importantChangeTexture,
+							order = 11,
+						},
+						importantChangeBorder = {
+							type = "toggle",
+							name = L["Change Border Style"],
+							desc = L["Use a different border for important casts"],
+							order = 20,
+						},
+						importantBorder = {
+							type = "select",
+							dialogControl = "LSM30_Border",
+							name = L["Border"],
+							desc = L["Set the border style for important casts"],
+							values = lsmlist.border,
+							disabled = importantChangeBorder,
+							order = 21,
+						},
+						importantBorderColor = {
+							type = "color",
+							name = L["Border Color"],
+							desc = L["Set the color of the cast bar border for important casts"],
+							get = getColor,
+							set = setColor,
+							disabled = importantChangeBorder,
+							order = 22,
+						},
+						importantBorderAlpha = {
+							type = "range",
+							name = L["Border Alpha"],
+							desc = L["Set the alpha of the cast bar border for important casts"],
+							isPercent = true,
+							min = 0, max = 1, bigStep = 0.025,
+							disabled = importantChangeBorder,
+							order = 23,
+						},
+					},
+				},
 				toolheader = {
 					type = "header",
 					name = L["Tools"],
@@ -1260,7 +1693,13 @@ Quartz3.CastBarTemplate.defaults = {
 	hidetimetext = false,
 	hidecasttime = false,
 	timefontsize = 12,
+	fontOutline = "SHADOW",
+	fontShadowColor = {0, 0, 0, 1},
+	fontShadowOffsetX = 0.8,
+	fontShadowOffsetY = -0.8,
 	targetname = false,
+	targetnamestyle = "default",
+	spellrank = false,
 	border = "Blizzard Tooltip",
 	nametextx = 3,
 	nametexty = 0,
@@ -1274,6 +1713,16 @@ Quartz3.CastBarTemplate.defaults = {
 	noInterruptChangeColor = false,
 	noInterruptColor = {1.0, 0.49, 0},
 	noInterruptShield = true,
+
+	importantChangeColor = true,
+	importantColor = {1.0, 0.2, 0.8},
+	importantNoInterruptColor = {0.6, 0.2, 1.0},
+	importantChangeTexture = false,
+	importantTexture = "Runes",
+	importantChangeBorder = false,
+	importantBorder = "Tooltip enlarged",
+	importantBorderColor = {1.0, 0.2, 0.8},
+	importantBorderAlpha = 1,
 }
 Quartz3.CastBarTemplate.template = CastBarTemplate
 Quartz3.CastBarTemplate.bars = {}
@@ -1299,8 +1748,13 @@ function Quartz3.CastBarTemplate:new(parent, unit, name, localizedName, config)
 	bar:SetClampedToScreen(true)
 
 	bar.Bar      = Quartz3:CreateStatusBar(nil, bar)
-	bar.Text     = bar.Bar:CreateFontString(nil, "OVERLAY")
-	bar.TimeText = bar.Bar:CreateFontString(nil, "OVERLAY")
+
+	bar.TextFrame = CreateFrame("Frame", nil, bar)
+	bar.TextFrame:SetAllPoints(bar.Bar)
+	bar.TextFrame:SetFrameLevel(bar.Bar:GetFrameLevel() + 4)
+
+	bar.Text     = bar.TextFrame:CreateFontString(nil, "OVERLAY")
+	bar.TimeText = bar.TextFrame:CreateFontString(nil, "OVERLAY")
 	bar.Icon     = bar.Bar:CreateTexture(nil, "ARTWORK")
 	bar.Spark    = bar.Bar:CreateTexture(nil, "OVERLAY")
 	bar.MeasureText = bar:CreateFontString(nil, "OVERLAY")
@@ -1317,13 +1771,23 @@ function Quartz3.CastBarTemplate:new(parent, unit, name, localizedName, config)
 		-- border shown instead of the regular border while a cast can not be interrupted
 		bar.NoInterruptBorder = CreateFrame("Frame", nil, bar, "BackdropTemplate")
 		bar.NoInterruptBorder:SetAllPoints(bar)
-		bar.NoInterruptBorder:SetFrameLevel(bar:GetFrameLevel())
+		bar.NoInterruptBorder:SetFrameLevel(bar:GetFrameLevel() + 1)
 		bar.NoInterruptBorder.backdrop = { tile = true, tileSize = 16, edgeSize = 16, --edgeFile = "", -- set by ApplySettings
 		                                   insets = {left = 4, right = 4, top = 4, bottom = 4} }
 		bar.NoInterruptBorder:Hide()
 	end
 
+	bar.ImportantBorderOverlay = CreateFrame("Frame", nil, bar, "BackdropTemplate")
+	bar.ImportantBorderOverlay:SetAllPoints(bar)
+	bar.ImportantBorderOverlay:SetFrameLevel(bar:GetFrameLevel() + 3)
+	bar.ImportantBorderOverlay.backdrop = {
+		edgeSize = 16,
+		insets = {left = 4, right = 4, top = 4, bottom = 4},
+	}
+	bar.ImportantBorderOverlay:Hide()
+
 	bar.lastNotInterruptible = false
+	bar.isImportant = false
 
 	bar.backdrop = { bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
 	                 tile = true, tileSize = 16, edgeSize = 16, --edgeFile = "", -- set by ApplySettings

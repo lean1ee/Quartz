@@ -23,7 +23,7 @@ local MODNAME = "Pet"
 local Pet = Quartz3:NewModule(MODNAME)
 
 local WoWRetail = (WOW_PROJECT_ID == WOW_PROJECT_MAINLINE)
-local WoWForever = (WOW_PROJECT_ID == WOW_PROJECT_CAMELOT)
+local WoWForever = Quartz3.IsForever
 
 local db, getOptions
 
@@ -76,6 +76,7 @@ end
 
 function Pet:OnEnable()
 	self.Bar:RegisterEvents()
+	self.Bar.lastNotInterruptible = false
 	self:ApplySettings()
 end
 
